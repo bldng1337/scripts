@@ -1,0 +1,18 @@
+{
+  "name": "dev-cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun run build:dev && bun run build:gpu",
+    "build:dev": "bun build --compile src/dev.ts --outfile dist/dev.exe",
+    "build:gpu": "bun build --compile src/gpu.ts --outfile dist/gpu.exe",
+    "dev": "bun src/dev.ts",
+    "gpu": "bun src/gpu.ts",
+    "test": "bun test",
+    "start": "bun src/dev.ts"
+  },
+  "dependencies": {
+    "psychoscript": "^0.21.0"
+  }
+}

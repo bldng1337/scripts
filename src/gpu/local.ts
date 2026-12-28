@@ -1,0 +1,185 @@
+// The built-in `local` session: plain processes, plain files, and a FIFO queue
+// that lets several agents share one GPU.
+
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, renameSync, rmSync, statSync } from "fs";
+import { basename, dirname, join, resolve } from "path";
+
+import { db, STATE_DIR } from "./db";
+import { GpuError, usage } from "./errors";
+import { capture, exitCodeOf, posixShell, run, RUN_CMD, shellCall, sq } from "./proc";
+import { sha256File } from "./transfer";
+import type { DetachedJob, Provider } from "./types";
+
+export const local: Provider = {
+  exec(_s, cmd, o = {}) {
+    const shell = posixShell();
+    if (!shell) return run(["cmd.exe", "/d", "/s", "/c", cmd], o);
+    // Git Bash children are invisible to Windows' process tree, so only its own
+    // `timeout` can end all of them. run()'s timer stays as the backstop.
+    if (process.platform === "win32" && o.timeoutSec) {
+      const { argv, env } = shellCall(shell, cmd, `timeout -k 2 ${o.timeoutSec} ${RUN_CMD}`);
+      return run(argv, { ...o, env, timeoutSec: o.timeoutSec + 5 });
+    }
+    const { argv, env } = shellCall(shell, cmd);
+    return run(argv, { ...o, env });
+  },
+
+  async execDetached(_s, cmd): Promise<DetachedJob> {
+    const dir = join(STATE_DIR, "jobs");
+    mkdirSync(dir, { recursive: true });
+    const job_id = crypto.randomUUID().slice(0, 8);
+    const log = join(dir, `${job_id}.log`);
+    const shell = posixShell();
+    const exit = shell && join(dir, `${job_id}.exit`).replaceAll("\\", "/");
+    const { argv, env } = shell
+      ? shellCall(shell, cmd, `${RUN_CMD}; echo $? > ${sq(exit!)}`)
+      : { argv: ["cmd.exe", "/d", "/s", "/c", cmd], env: {} };
+    const fd = openSync(log, "w");
+    const p = Bun.spawn(argv, {
+      env: { ...process.env, ...env },
+      stdio: ["ignore", fd, fd],
+      detached: true,
+      windowsHide: true,
+    });
+    p.unref();
+    closeSync(fd);
+    return { job_id, log, exit_file: exit };
+  },
+
+  async stat(_s, path) {
+    if (!existsSync(path)) throw new GpuError("NOT_FOUND", `No such file: ${path}`);
+    if (!statSync(path).isFile()) throw usage(`${path} is not a regular file; tar directories first.`);
+    return { path: resolve(path), size: statSync(path).size, sha256: await sha256File(path) };
+  },
+
+  async *readRange(_s, path, offset, length) {
+    yield* Bun.file(path).slice(offset, offset + length).stream();
+  },
+
+  async upload(_s, from, to, sha256) {
+    const intoDir = /[\\/]$/.test(to) || (existsSync(to) && statSync(to).isDirectory());
+    const target = resolve(intoDir ? join(to, basename(from)) : to);
+    if (target === resolve(from)) return target;
+    mkdirSync(dirname(target), { recursive: true });
+    const part = `${target}.part`;
+    copyFileSync(from, part);
+    if ((await sha256File(part)) !== sha256) {
+      rmSync(part, { force: true });
+      throw new GpuError("TRANSFER", `Checksum mismatch copying ${from}`);
+    }
+    renameSync(part, target);
+    return target;
+  },
+
+  async stop() {
+    throw usage("`local` is built in and cannot be stopped.");
+  },
+};
+
+// ─── Telemetry ─────────────────────────────────────────────────────────────
+
+export interface GpuStat {
+  index: number;
+  name: string;
+  vram_total_mb: number;
+  vram_used_mb: number;
+  util_pct: number | null;
+  temp_c: number | null;
+  power_w: number | null;
+}
+
+/** Empty when this machine has no NVIDIA driver. */
+export async function localGpus(): Promise<GpuStat[]> {
+  if (!Bun.which("nvidia-smi")) return [];
+  const r = await capture((io) =>
+    run(
+      ["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
+      { ...io, timeoutSec: 15 },
+    ),
+  );
+  if (r.exitCode !== 0) return [];
+  const num = (v?: string) => (v && Number.isFinite(Number(v)) ? Number(v) : null);
+  return r.stdout.trim().split(/\r?\n/).map((line) => {
+    const [index, name, total, used, util, temp, power] = line.split(",").map((v) => v.trim());
+    return {
+      index: Number(index),
+      name: name!,
+      vram_total_mb: Number(total),
+      vram_used_mb: Number(used),
+      util_pct: num(util),
+      temp_c: num(temp),
+      power_w: num(power),
+    };
+  });
+}
+
+// ─── FIFO queue ────────────────────────────────────────────────────────────
+
+export interface QueueEntry {
+  id: number;
+  pid: number;
+  label: string;
+  created_at: number;
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e: any) {
+    // EPERM: it exists but belongs to someone else.
+    return e.code === "EPERM";
+  }
+}
+
+/** The live queue, head first. Rows whose wrapper crashed are evicted. */
+export function localQueue(): QueueEntry[] {
+  const rows = db().query<QueueEntry, []>("SELECT * FROM local_queue ORDER BY id").all();
+  return rows.filter((r) => {
+    if (alive(r.pid)) return true;
+    db().query("DELETE FROM local_queue WHERE id = ? AND pid = ?").run(r.id, r.pid);
+    return false;
+  });
+}
+
+/** Waits for the turn, runs `argv` on inherited stdio, and returns its exit code. */
+export async function queuedRun(label: string, argv: string[]): Promise<number> {
+  const bin = Bun.which(argv[0]!);
+  if (!bin) {
+    console.error(`gpu: command not found: ${argv[0]}`);
+    return 127;
+  }
+  let child: Bun.Subprocess | undefined;
+  let received: NodeJS.Signals | undefined;
+  const onSignal = (sig: NodeJS.Signals) => {
+    received = sig;
+    // On Windows the console already delivered Ctrl+C to the child, and kill()
+    // would be a hard stop that denies it a clean shutdown.
+    if (process.platform !== "win32" || sig !== "SIGINT") child?.kill(sig);
+  };
+  const signals = ["SIGINT", "SIGTERM"] as const;
+  for (const s of signals) process.on(s, onSignal);
+
+  const { lastInsertRowid } = db()
+    .query("INSERT INTO local_queue (pid, label, created_at) VALUES (?, ?, ?)")
+    .run(process.pid, label, Date.now());
+  const id = Number(lastInsertRowid);
+  try {
+    let announced = 0;
+    while (!received) {
+      const head = localQueue()[0];
+      if (!head || head.id === id) break;
+      if (head.id !== announced) console.error(`gpu: waiting for local GPU, held by "${head.label}" (pid ${head.pid})`);
+      announced = head.id;
+      await Bun.sleep(400);
+    }
+    if (received) return received === "SIGINT" ? 130 : 143;
+    child = Bun.spawn([bin, ...argv.slice(1)], { stdio: ["inherit", "inherit", "inherit"] });
+    if (received) child.kill(received);
+    await child.exited;
+    return exitCodeOf(child);
+  } finally {
+    db().query("DELETE FROM local_queue WHERE id = ?").run(id);
+    for (const s of signals) process.off(s, onSignal);
+  }
+}
