@@ -118,7 +118,7 @@ export function setProgress(sessionId: string, set: { done?: number; total?: num
   const done = set.done ?? old?.done ?? null;
   const total = set.total ?? old?.total ?? null;
   // A new total or a step backwards means another run or phase has begun.
-  const same = old?.done != null && old.total === total && done! >= old.done;
+  const same = !!old && old.total === total && (done ?? 0) >= (old.done ?? 0);
   db()
     .query("INSERT OR REPLACE INTO progress VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
     .run(

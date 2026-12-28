@@ -171,6 +171,10 @@ test("watch progress shows up in sessions with an ETA, and a new watch clears it
   await gpu("watch", "local", "--code", `status("no bar"); alert("x")`);
   expect(await progress()).toMatchObject({ done: null, total: null, status: "no bar", eta_sec: null });
 
+  // A job that never gets to its first step must look stalled, not fresh.
+  const stuck = await gpu("watch", "local", "--interval", "1s", "--code", `const p = ctx.session.progress; status("starting"); if (p && ctx.now - p.changed_at > 900) alert("stalled")`);
+  expect(stuck.json().message).toBe("stalled");
+
   const bad = await gpu("watch", "local", "--interval", "1s", "--code", "progress(null, 10)");
   expect(bad.code).toBe(9);
   expect(bad.err).toContain("needs numbers, got [null,10]");
