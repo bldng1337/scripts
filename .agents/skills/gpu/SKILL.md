@@ -1,0 +1,102 @@
+---
+name: gpu
+description: Rent, use and monitor GPUs (Vast.ai, Google Colab, local GPU). Use when a task needs a GPU, such as training, fine-tuning, batch inference or rendering, or when asked about running GPU sessions, their cost, or their progress.
+---
+
+# gpu
+
+`gpu` is a command-line tool that never prompts. `gpu <command> --help` has the details that this page leaves out. File paths starting with `assets/` are relative to this skill's folder.
+
+## Rules
+
+1. **Renting costs the user's money.** Rent only when the user asked for it or agreed. Tell them the machine and its hourly price.
+2. **Always `gpu stop` what you rented**, also when the job failed or you give up. It deletes everything on the machine, so download the results first. Then check `gpu sessions`.
+3. **Leave other sessions alone.** Any you did not create belong to the user or another agent.
+4. **Estimated over 30 minutes: start a watch.** See [Watch](#watch).
+5. **Something worth seeing: set up a page.** Training runs always qualify. See [Dashboard](#dashboard).
+
+## Pick a machine
+
+- **Local**: free, so prefer it when the job fits. Agents share it through a queue: always use `gpu local run --label "<name>" -- <cmd...>`, never start GPU work directly. It blocks until the job ends, so run it in the background.
+- **Rented**: compare with `gpu offers --vram 24 --estimated-hours 3 --json`. Give the hours, because Colab can take its machines back at any time and long jobs should weigh that.
+
+```bash
+gpu quota                 # funds, and what is already running
+gpu acquire vast:123 --fallback vast:456,colab:gpu-t4-standard --name llama-lora --json
+```
+
+Offers go stale within minutes, so pass a few fallbacks. The session id is `.session.id`. `--disk` (default 40 GB) and `--image` only affect Vast.
+
+## Run the job
+
+```bash
+tar czf job.tgz train.py data
+gpu upload $S job.tgz /root/job/
+gpu exec $S --cmd 'cd /root/job && tar xzf job.tgz && pip install -q -r requirements.txt'
+gpu exec $S --cmd 'cd /root/job && python -u train.py' --detach --json   # { job_id, log, exit_file }
+```
+
+- Anything longer than a few minutes gets `--detach`. It then survives your shell and your turn. Keep `log` and `exit_file`: the latter appears when the job ends and holds its exit code.
+- Use absolute paths. The starting folder differs between providers.
+- Try a few steps first. That catches crashes cheaply and gives you a real estimate of the total time.
+- Have the job append one JSON object per report to a file, such as `{"step": 420, "loss": 0.31}`, and flush it. The watch and the charts read that. `NaN` is not valid JSON: write `null`. A tick only sees the newest line, so repeat rare values such as the last eval score in every line.
+- Save checkpoints. A rented machine can disappear, above all on Colab, so have the watch copy them to this computer as the job runs. Write each to a temporary name and rename it when complete, so that no half-written file is copied.
+
+## Watch
+
+`gpu watch` blocks until its script calls `alert()`, then prints the alert as JSON. So run it **in the background** and carry on or end your turn: its exit is your signal. Do not poll with `exec` in a loop.
+
+Required if you expect the job to take over 30 minutes. For shorter ones it is optional.
+
+Copy [assets/watch.js](assets/watch.js) to your working folder, set the constants at its top, and start it with this probe (fill in the two paths, `EXIT_FILE` and `METRICS.jsonl`):
+
+```bash
+gpu watch $S --interval 60s --script watch.js --probe 'printf "{\"exit\":%s,\"last\":%s}" "$(cat EXIT_FILE 2>/dev/null || echo null)" "$(tail -n1 METRICS.jsonl 2>/dev/null | grep . || echo null)"'
+```
+
+It shows progress and time left in the dashboard, and alerts when the job ends, stalls, diverges or passes its budget. Writing your own? Cover at least the job **ending, failing and stalling**, or a crash leaves you waiting on a machine that still costs money.
+
+- List checkpoints and results in `KEEP`. The watch then copies them into the folder it runs in whenever they change, without a tool call. An alert waits for these copies and lists them under `downloads`, with an `error` for any that failed.
+- GPU load and memory, cost and time left are recorded without any code. The script also gets them, as `gpus` and `ctx.session`.
+- After an alert the job is still running and nobody is watching. Handle it, then continue with `gpu watch $S --repeat` from the same folder.
+- If your background commands have a time limit, set `CHECK_IN_SEC` below it and use `--repeat` after each check-in.
+- Exit code 9 means that three ticks in a row failed. Look at stderr: either the machine is gone or the probe is wrong.
+- `local run` has no log or exit file of its own. Redirect them: `gpu local run --label x -- bash -c 'python -u train.py > run.log 2>&1; echo $? > run.exit'`, then watch `local`.
+
+## Dashboard
+
+The user has a dashboard with every session's status, GPU load, cost, progress and alerts. They open it when they want to look: **never start `gpu webui` yourself**. Your part is to fill it. The watch already does that for everything above, so make no page just for a progress bar.
+
+Add a page when there is more to see: loss curves, eval scores, sample images, a table of results.
+
+- **Metrics over time**: use [assets/charts.html](assets/charts.html) as it is. It draws one chart for each number in what the watch passes to `publish()`, with `step` as the x-axis, and shows stored images below: `gpu ui set $S <skill folder>/assets/charts.html`
+- **Sample images**: have the job overwrite one file, such as `/root/job/sample.png`, and set `SAMPLE` in the watch script to it. In a script of your own, `await media("/root/job/sample.png")` fetches the file and returns a URL to `publish()`. Audio and video work too, but need your own page.
+- **Anything else**: write your own page. `gpu ui set --help` describes the data it receives.
+
+## Finish
+
+```bash
+gpu download $S /root/job/model.safetensors ./model.safetensors --parallel 4   # unless the watch already did
+gpu stop $S
+gpu sessions
+```
+
+Tell the user the result, where the files are, what it cost (`cost_usd` in `gpu sessions --json`, read it before stopping) and that the machine is gone.
+
+## When something fails
+
+Branch on the exit code:
+
+| Code | Meaning | Do |
+|---|---|---|
+| 3 | not logged in | tell the user which login is missing |
+| 4 | session or file not found | check `gpu sessions`; the machine may be gone |
+| 5 | offer or runtime unavailable | take the next offer |
+| 6 | timed out | failed offers are already destroyed; try another |
+| 8 | transfer broke off | repeat the same command, downloads resume |
+
+`exec` and `local run` instead return the command's own code. On Vast, 255 is a failed SSH connection.
+
+If `acquire` reports `leaked`, that machine is still being billed: run `gpu stop` on it.
+
+If the tool itself was in the way, record it: `gpu feedback --kind <bug|workaround|missing> --msg "..."`.

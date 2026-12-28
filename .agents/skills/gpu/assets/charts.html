@@ -1,0 +1,98 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Metrics</title>
+<!-- For `gpu ui set`. One chart per number in the published snapshots, over `step` if there
+     is one, else over time. Images stored with media() appear below, newest first. -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.min.css">
+<style>
+  :root { color-scheme: light dark; --bg: light-dark(#fff, #161718); --text: light-dark(#1d1f20, #e8e8e4); --dim: light-dark(#63686b, #9aa0a3); }
+  body { margin: 0; padding: 16px; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  #charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 20px; }
+  section { min-width: 0; }
+  #samples { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 12px; margin-top: 20px; }
+  figure { margin: 0; }
+  img { display: block; width: 100%; border-radius: 4px; }
+  figcaption { color: var(--dim); font-size: 13px; }
+  h2 { font-size: 14px; margin: 0 0 4px; }
+  h2 span { color: var(--dim); font-weight: 400; }
+</style>
+<p id="empty">Waiting for the first metrics.</p>
+<div id="charts"></div>
+<div id="samples"></div>
+<script src="https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js"></script>
+<script>
+const charts = document.getElementById("charts");
+const color = (light, dark) => (matchMedia("(prefers-color-scheme: dark)").matches ? dark : light);
+const format = (v) => (v === 0 || (Math.abs(v) >= 0.001 && Math.abs(v) < 1e6) ? String(+v.toPrecision(5)) : v.toExponential(2));
+let history = [];
+
+function drawSamples() {
+  const isImage = (v) => typeof v === "string" && /^\/media\/\w+\.(png|jpe?g|webp|gif)$/.test(v);
+  const seen = new Set();
+  const figures = [];
+  for (const h of history.toReversed()) {
+    for (const [name, src] of Object.entries(h.payload ?? {})) {
+      // The same picture is published again until the job writes a new one: keep its first step.
+      if (!isImage(src)) continue;
+      if (seen.has(src)) {
+        figures.find((f) => f.src === src).step = h.payload.step;
+        continue;
+      }
+      seen.add(src);
+      figures.push({ src, name, step: h.payload.step });
+    }
+  }
+  document.getElementById("samples").replaceChildren(...figures.slice(0, 12).map((f) => {
+    const figure = document.createElement("figure");
+    const caption = document.createElement("figcaption");
+    caption.textContent = f.step === undefined ? f.name : `${f.name}, step ${f.step}`;
+    figure.append(Object.assign(document.createElement("img"), { src: f.src, alt: caption.textContent }), caption);
+    return figure;
+  }));
+  return figures.length;
+}
+
+function draw() {
+  const isNumber = (v) => typeof v === "number";
+  const names = [...new Set(history.flatMap((h) => Object.keys(h.payload ?? {}).filter((k) => k !== "step" && isNumber(h.payload[k]))))];
+  document.getElementById("empty").hidden = names.length + drawSamples() > 0;
+  // All sections first: a chart is sized once, and the column width depends on how many there are.
+  const sections = names.map(() => document.createElement("section"));
+  charts.replaceChildren(...sections);
+  names.forEach((name, i) => {
+    const section = sections[i];
+    // A metric may be missing from some snapshots, such as an eval score.
+    const points = history.filter((h) => isNumber(h.payload?.[name]));
+    const bySteps = points.every((h) => isNumber(h.payload.step));
+    const x = (h) => (bySteps ? h.payload.step : h.ts / 1000);
+    // uPlot needs ascending x. After a restart from a checkpoint, the newest value wins.
+    const byX = [...new Map(points.map((h) => [x(h), h.payload[name]]))].sort((a, b) => a[0] - b[0]);
+
+    const title = document.createElement("h2");
+    const value = document.createElement("span");
+    value.textContent = ` ${format(points.at(-1).payload[name])}`;
+    title.append(name, value);
+    section.append(title);
+    const axis = { stroke: color("#63686b", "#9aa0a3"), grid: { stroke: color("#ebebe7", "#2a2d2f"), width: 1 }, ticks: { show: false } };
+    new uPlot(
+      {
+        width: section.clientWidth,
+        height: 200,
+        legend: { show: false },
+        scales: { x: { time: !bySteps } },
+        axes: [axis, { ...axis, size: 64, values: (_, ticks) => ticks.map(format) }],
+        series: [{}, { stroke: color("#17803d", "#55c57a"), width: 2 }],
+      },
+      [byX.map((p) => p[0]), byX.map((p) => p[1])],
+      section,
+    );
+  });
+}
+
+addEventListener("message", (e) => {
+  if (e.data.type !== "snapshot") return;
+  history = e.data.history;
+  draw();
+});
+addEventListener("resize", draw);
+</script>
