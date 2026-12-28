@@ -8,7 +8,7 @@ import { join } from "path";
 import { parseArgs, type ParseArgsConfig } from "util";
 import { Runtime } from "psychoscript";
 
-import { db, type getProgress, STATE_DIR } from "./gpu/db";
+import { db, type getLoad, type getProgress, STATE_DIR } from "./gpu/db";
 import { asGpuError, EXIT, GpuError, usage } from "./gpu/errors";
 import { acquire, findOffers, providers, quota, requireSession, sessions, stopSession, TIER_NAMES, type Tier } from "./gpu/lifecycle";
 import { queuedRun } from "./gpu/local";
@@ -36,6 +36,14 @@ function table(rows: string[][]): string {
 }
 const usd = (v: unknown) => (typeof v === "number" ? `$${v.toFixed(3)}` : "?");
 const hrs = (v: unknown) => (typeof v === "number" ? `${v.toFixed(1)}h` : "?");
+
+/** Readings older than this say nothing about now. */
+const LOAD_FRESH_MS = 10 * 60_000;
+
+function loadText(l: ReturnType<typeof getLoad>): string {
+  if (!l?.gpus.length || Date.now() - l.ts > LOAD_FRESH_MS) return "-";
+  return l.gpus.map((g) => `${g.util_pct ?? "?"}%`).join(" ");
+}
 
 function progressText(p: ReturnType<typeof getProgress>): string {
   if (!p) return "-";
@@ -224,8 +232,8 @@ the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.
       for (const e of r.errors) log(`${e.provider}: ${e.message}`);
       emit(v.json, r, () =>
         table([
-          ["ID", "LABEL", "STATUS", "GPU", "$/H", "PROGRESS"],
-          ...r.sessions.map((s) => [s.id, s.label ?? "-", s.status, String(s.meta.gpu ?? "-"), s.id === "local" ? "$0" : usd(s.meta.dph_total), progressText(s.progress)]),
+          ["ID", "LABEL", "STATUS", "GPU", "$/H", "COST", "LOAD", "PROGRESS"],
+          ...r.sessions.map((s) => [s.id, s.label ?? "-", s.status, String(s.meta.gpu ?? "-"), s.id === "local" ? "$0" : usd(s.meta.dph_total), s.id === "local" ? "$0" : usd(s.cost_usd), loadText(s.load), progressText(s.progress)]),
         ]),
       );
     },
@@ -273,6 +281,8 @@ the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.
     about: "Block until a script calls alert(), then print the alert as JSON",
     more: `Each tick runs the script in a sandbox (15 s limit) with these globals:
   state               JSON printed by --probe, or null without one
+  gpus                read before every tick, [] without nvidia-smi: [{ index, name,
+                      util_pct, vram_used_mb, vram_total_mb, temp_c, power_w }]
   ctx                 { now, elapsedSec, session, quota, lastAlerts } (newest alert first)
   await exec(cmd)     { exitCode, stdout, stderr } from the session
   progress(done, total, status?)
@@ -285,6 +295,8 @@ override what was saved. Three failed ticks in a row (probe not exiting 0 with J
 script error) end the watch with exit code 9. ctx.session.progress is what earlier
 ticks reported; its changed_at is when done last moved, which reveals a stall:
   if (ctx.now - ctx.session.progress?.changed_at > 10 * 60e3) alert("stalled")
+ctx.session.cost_usd is the rent so far (null if unknown), for budgets:
+  if (ctx.session.cost_usd > 5) alert("over budget")
 Example:
   gpu watch vast:1 --probe "tail -n1 log.jsonl" --code 'progress(state.step, 1000, "loss " + state.loss); if (state.step >= 1000) alert("done", state)'`,
     options: { interval: str, probe: str, script: str, code: str, repeat: flag },
@@ -310,7 +322,7 @@ Example:
   "ui set": {
     usage: "ui set <session> <file.html | --stdin>",
     about: "Store the HTML page the web UI shows for a session",
-    more: `Optional: progress, status and alerts are already shown above the page, so make one
+    more: `Optional: progress, status, GPU load, cost and alerts are already shown above the page, so make one
 only for more than that, such as charts. Libraries load from a CDN, for example
 https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js (and uPlot.min.css).
 The page runs in a sandboxed iframe and receives, on load and after each publish():

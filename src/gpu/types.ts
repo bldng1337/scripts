@@ -22,6 +22,17 @@ export interface Session {
   stopped_at: number | null;
 }
 
+/** One nvidia-smi reading. Fields the card does not report are null. */
+export interface GpuStat {
+  index: number;
+  name: string;
+  vram_total_mb: number | null;
+  vram_used_mb: number | null;
+  util_pct: number | null;
+  temp_c: number | null;
+  power_w: number | null;
+}
+
 export interface Offer {
   id: string;
   provider: ProviderName;

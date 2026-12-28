@@ -1,7 +1,7 @@
 // Cross-provider logic: offers, acquire with fallback, session list, quota.
 
 import { colab, colabAcquire, colabLookup, colabRuntimes, colabSession, colabSpecs, colabTier, colabUnits, hardware, specId, USD_PER_UNIT } from "./colab";
-import { getProgress, getSession, listSessions, markStopped, saveSession } from "./db";
+import { getLoad, getProgress, getSession, listSessions, markStopped, saveSession } from "./db";
 import { asGpuError, GpuError, message, usage } from "./errors";
 import { local, localGpus, localQueue } from "./local";
 import type { AcquireOptions, Offer, Provider, ProviderName, Session } from "./types";
@@ -21,9 +21,10 @@ export async function requireSession(id: string): Promise<Session> {
   const { provider, ref } = parseId(id);
   const known = getSession(id);
   if (known && known.status === "running") return known;
-  const found = provider === "vast" ? await vastLookup(ref) : await colabLookup(ref);
+  const remote = provider === "vast" ? await vastLookup(ref) : await colabLookup(ref);
+  const found = remote && !known ? adopted(remote) : remote;
   if (!found) {
-    if (known && !known.stopped_at) markStopped(id);
+    if (known && !known.stopped_at) markStopped(id, "gone");
     throw new GpuError("NOT_FOUND", `No live session ${id}. See \`gpu sessions\`.`);
   }
   if (found.status !== "running") throw new GpuError("UNAVAILABLE", `${id} is not running yet (${found.status}).`);
@@ -35,9 +36,20 @@ export async function requireSession(id: string): Promise<Session> {
 /** What a session list or a watch script may see: no connection secrets. */
 export function publicSession(s: Session) {
   const { conn, meta, ...rest } = s;
-  const { request_id, ...shown } = meta;
-  return { ...rest, ...(conn.host && { ssh: { host: conn.host, port: conn.port } }), meta: shown, progress: getProgress(s.id) };
+  const { request_id, start_unknown, ...shown } = meta;
+  return { ...rest, ...(conn.host && { ssh: { host: conn.host, port: conn.port } }), meta: shown, cost_usd: costSoFar(s), progress: getProgress(s.id), load: getLoad(s.id) };
 }
+
+/** Rent only: hourly price times lifetime. Null when either is not known. */
+export function costSoFar(s: Session, now = Date.now()): number | null {
+  if (s.id === "local") return 0;
+  // "gone" sessions ended at some point before `stopped_at`, when it was noticed.
+  if (s.meta.dph_total == null || s.meta.start_unknown || s.status === "gone") return null;
+  return s.meta.dph_total * Math.max(0, ((s.stopped_at ?? now) - s.created_at) / 3600_000);
+}
+
+/** Colab does not say when a runtime started, so one made elsewhere has no known cost. */
+const adopted = (s: Session): Session => (s.provider === "colab" ? { ...s, meta: { ...s.meta, start_unknown: true } } : s);
 
 export interface ProviderFailure {
   provider: ProviderName;
@@ -266,7 +278,7 @@ export async function sessions() {
         for (const r of remote) {
           const k = mine.find((s) => s.id === r.id);
           live.push({
-            ...publicSession(k ? { ...k, status: provider === "vast" ? r.status : k.status, meta: { ...k.meta, ...r.meta } } : r),
+            ...publicSession(k ? { ...k, status: provider === "vast" ? r.status : k.status, meta: { ...k.meta, ...r.meta } } : adopted(r)),
             tracked: !!k,
             verified: true,
           });

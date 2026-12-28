@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 
-import type { Session } from "./types";
+import type { GpuStat, Session } from "./types";
 
 /** GPU_CLI_HOME relocates the state directory (used by the tests). */
 export const STATE_DIR = process.env.GPU_CLI_HOME || join(homedir(), ".local", "share", "gpu-cli");
@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS watch_configs (session_id TEXT PRIMARY KEY, interval_
 CREATE TABLE IF NOT EXISTS alerts (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, ts INTEGER, message TEXT, data_json TEXT);
 CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, ts INTEGER, payload_json TEXT);
 CREATE TABLE IF NOT EXISTS progress (session_id TEXT PRIMARY KEY, done REAL, total REAL, status TEXT, start_done REAL, started_at INTEGER, changed_at INTEGER, updated_at INTEGER);
+CREATE TABLE IF NOT EXISTS gpu_load (session_id TEXT PRIMARY KEY, ts INTEGER, gpus_json TEXT);
 CREATE TABLE IF NOT EXISTS artifacts (session_id TEXT PRIMARY KEY, html TEXT, updated_at INTEGER);
 CREATE TABLE IF NOT EXISTS local_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER, label TEXT, created_at INTEGER);
 CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, session_id TEXT, cmd TEXT, message TEXT);
@@ -147,4 +148,14 @@ export function getProgress(sessionId: string) {
     if (left > 0) eta_sec = Math.round(left / 1000);
   }
   return { done: p.done, total: p.total, status: p.status, eta_sec, changed_at: p.changed_at, updated_at: p.updated_at };
+}
+
+export function setLoad(sessionId: string, gpus: GpuStat[]) {
+  db().query("INSERT OR REPLACE INTO gpu_load VALUES (?, ?, ?)").run(sessionId, Date.now(), JSON.stringify(gpus));
+}
+
+/** The latest reading a watch took, with its age left to the reader to judge. */
+export function getLoad(sessionId: string): { ts: number; gpus: GpuStat[] } | null {
+  const row = db().query<{ ts: number; gpus_json: string }, [string]>("SELECT ts, gpus_json FROM gpu_load WHERE session_id = ?").get(sessionId);
+  return row && { ts: row.ts, gpus: JSON.parse(row.gpus_json) };
 }

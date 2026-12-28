@@ -176,6 +176,37 @@ test("watch progress shows up in sessions with an ETA, and a new watch clears it
   expect(bad.err).toContain("needs numbers, got [null,10]");
 }, 20_000);
 
+test("watch hands GPU readings to the script and never fails without them", async () => {
+  const r = await gpu("watch", "local", "--code", `alert("x", gpus)`);
+  expect(r.code).toBe(0);
+  const data = r.json().data;
+  if (Bun.which("nvidia-smi")) {
+    expect(data[0]).toMatchObject({ index: 0, name: expect.any(String), vram_total_mb: expect.any(Number) });
+    const local = (await gpu("sessions", "--json")).json().sessions[0];
+    expect(local).toMatchObject({ cost_usd: 0, load: { gpus: data } });
+  } else expect(data).toEqual([]);
+}, 20_000);
+
+test("remote GPU readings: several cards, unsupported fields, no driver, broken driver", async () => {
+  const { sessionGpus } = await import("./local");
+  const read = (code: number, out: string) =>
+    sessionGpus({ exec: async (_s: any, _c: string, io: any) => (io.onStdout(Buffer.from(out)), code) } as any, { id: "vast:1" } as any, new AbortController().signal);
+  const two = await read(0, "0, RTX 3090, 24576, 1000, 87, 71, 300.5\n1, RTX 3090, 24576, 0, [N/A], 40, [Not Supported]\n");
+  expect(two).toMatchObject([{ util_pct: 87, power_w: 300.5 }, { index: 1, util_pct: null, power_w: null }]);
+  expect(await read(127, "")).toBeNull();
+  expect(read(9, "driver mismatch")).rejects.toThrow("driver mismatch");
+});
+
+test("cost is price times lifetime, and unknown rather than wrong", async () => {
+  const { costSoFar } = await import("./lifecycle");
+  const s: any = { id: "vast:1", status: "running", meta: { dph_total: 0.5 }, created_at: 0, stopped_at: null };
+  expect(costSoFar(s, 2 * 3600_000)).toBe(1);
+  expect(costSoFar({ ...s, status: "stopped", stopped_at: 3600_000 }, 9e9)).toBe(0.5);
+  expect(costSoFar({ ...s, status: "gone", stopped_at: 3600_000 })).toBeNull();
+  expect(costSoFar({ ...s, meta: { dph_total: null } })).toBeNull();
+  expect(costSoFar({ ...s, meta: { dph_total: 0.5, start_unknown: true } })).toBeNull();
+});
+
 test("downloads resume after drops and never promote corrupt data", async () => {
   const { download } = await import("./transfer");
   const data = crypto.getRandomValues(new Uint8Array(60_000));

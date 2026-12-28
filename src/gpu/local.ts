@@ -8,7 +8,7 @@ import { db, STATE_DIR } from "./db";
 import { GpuError, usage } from "./errors";
 import { capture, exitCodeOf, posixShell, run, RUN_CMD, shellCall, sq } from "./proc";
 import { sha256File } from "./transfer";
-import type { DetachedJob, Provider } from "./types";
+import type { DetachedJob, GpuStat, Provider, Session } from "./types";
 
 export const local: Provider = {
   exec(_s, cmd, o = {}) {
@@ -78,39 +78,42 @@ export const local: Provider = {
 
 // ─── Telemetry ─────────────────────────────────────────────────────────────
 
-export interface GpuStat {
-  index: number;
-  name: string;
-  vram_total_mb: number;
-  vram_used_mb: number;
-  util_pct: number | null;
-  temp_c: number | null;
-  power_w: number | null;
-}
+const GPU_QUERY = [
+  "nvidia-smi",
+  "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw",
+  "--format=csv,noheader,nounits",
+];
 
-/** Empty when this machine has no NVIDIA driver. */
-export async function localGpus(): Promise<GpuStat[]> {
-  if (!Bun.which("nvidia-smi")) return [];
-  const r = await capture((io) =>
-    run(
-      ["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
-      { ...io, timeoutSec: 15 },
-    ),
-  );
-  if (r.exitCode !== 0) return [];
+function parseGpus(csv: string): GpuStat[] {
   const num = (v?: string) => (v && Number.isFinite(Number(v)) ? Number(v) : null);
-  return r.stdout.trim().split(/\r?\n/).map((line) => {
+  return csv.trim().split(/\r?\n/).filter(Boolean).map((line) => {
     const [index, name, total, used, util, temp, power] = line.split(",").map((v) => v.trim());
     return {
       index: Number(index),
       name: name!,
-      vram_total_mb: Number(total),
-      vram_used_mb: Number(used),
+      vram_total_mb: num(total),
+      vram_used_mb: num(used),
       util_pct: num(util),
       temp_c: num(temp),
       power_w: num(power),
     };
   });
+}
+
+/** Empty when this machine has no NVIDIA driver. */
+export async function localGpus(): Promise<GpuStat[]> {
+  if (!Bun.which("nvidia-smi")) return [];
+  const r = await capture((io) => run(GPU_QUERY, { ...io, timeoutSec: 15 }));
+  return r.exitCode === 0 ? parseGpus(r.stdout) : [];
+}
+
+/** GPU readings of any session; null when it has no nvidia-smi. */
+export async function sessionGpus(p: Provider, s: Session, signal: AbortSignal): Promise<GpuStat[] | null> {
+  if (s.id === "local") return Bun.which("nvidia-smi") ? localGpus() : null;
+  const r = await capture((io) => p.exec(s, GPU_QUERY.join(" "), io), { timeoutSec: 15, signal });
+  if (r.exitCode === 127) return null;
+  if (r.exitCode !== 0) throw new Error(`nvidia-smi exited ${r.exitCode}: ${(r.stderr || r.stdout).trim().slice(-200)}`);
+  return parseGpus(r.stdout);
 }
 
 // ─── FIFO queue ────────────────────────────────────────────────────────────

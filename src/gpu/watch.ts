@@ -4,12 +4,13 @@
 
 import { Host, Runtime } from "psychoscript";
 
-import { clearProgress, db, lastAlerts, setProgress, type Alert } from "./db";
+import { clearProgress, db, lastAlerts, setLoad, setProgress, type Alert } from "./db";
 import { asGpuError, GpuError, message, usage } from "./errors";
 import { sleep } from "./http";
 import { providers, publicSession, quota } from "./lifecycle";
+import { sessionGpus } from "./local";
 import { capture } from "./proc";
-import type { Session } from "./types";
+import type { GpuStat, Session } from "./types";
 
 const SCRIPT_TIMEOUT_MS = 15_000;
 const PROBE_TIMEOUT_SEC = 60;
@@ -59,12 +60,35 @@ export async function watch(s: Session, o: WatchOptions, signal: AbortSignal, lo
 
   const startedAt = Date.now();
   let funds: { at: number; value: unknown } | undefined;
+  let hasSmi = true;
+  let smiError = "";
   let failures = 0;
+
+  /** Never fails the tick: the readings are a bonus the script did not ask for. */
+  const readGpus = async (): Promise<GpuStat[]> => {
+    if (!hasSmi) return [];
+    try {
+      const gpus = await sessionGpus(providers[s.provider], s, signal);
+      if (!gpus) {
+        hasSmi = false;
+        log("no nvidia-smi on this session, so `gpus` stays empty");
+        return [];
+      }
+      setLoad(s.id, gpus);
+      smiError = "";
+      return gpus;
+    } catch (e) {
+      signal.throwIfAborted();
+      if (message(e) !== smiError) log(`GPU readings failed: ${(smiError = message(e))}`);
+      return [];
+    }
+  };
+
   for (;;) {
     const tickAt = Date.now();
     try {
       if (!funds || tickAt - funds.at > QUOTA_TTL_MS) funds = { at: tickAt, value: await quota() };
-      const state = config.probe_cmd ? await probe(s, config.probe_cmd, signal) : null;
+      const [state, gpus] = await Promise.all([config.probe_cmd ? probe(s, config.probe_cmd, signal) : null, readGpus()]);
       const now = Date.now();
       const ctx = {
         now,
@@ -73,7 +97,7 @@ export async function watch(s: Session, o: WatchOptions, signal: AbortSignal, lo
         quota: funds.value,
         lastAlerts: lastAlerts(s.id),
       };
-      const alert = await tick(s, config.script_source, { state, ctx }, signal, log);
+      const alert = await tick(s, config.script_source, { state, gpus, ctx }, signal, log);
       if (alert) return { session: s.id, message: alert.message, data: alert.data, ts: alert.ts };
       failures = 0;
     } catch (e) {
@@ -106,7 +130,7 @@ const amount = (v: unknown) => (typeof v === "number" ? v : typeof v === "string
 async function tick(
   s: Session,
   script: string,
-  values: { state: unknown; ctx: unknown },
+  values: { state: unknown; gpus: GpuStat[]; ctx: unknown },
   signal: AbortSignal,
   log: (m: string) => void,
 ): Promise<Alert | undefined> {
