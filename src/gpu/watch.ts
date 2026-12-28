@@ -11,6 +11,7 @@ import { providers, publicSession, quota } from "./lifecycle";
 import { sessionGpus } from "./local";
 import { capture } from "./proc";
 import type { GpuStat, Session } from "./types";
+import { watchFiles } from "./watch-files";
 
 const SCRIPT_TIMEOUT_MS = 15_000;
 const PROBE_TIMEOUT_SEC = 60;
@@ -58,6 +59,7 @@ export async function watch(s: Session, o: WatchOptions, signal: AbortSignal, lo
   // A new watch is about a new job, so the last one's bar must not linger.
   if (!o.repeat) clearProgress(s.id);
 
+  const files = watchFiles(s, signal, log);
   const startedAt = Date.now();
   let funds: { at: number; value: unknown } | undefined;
   let hasSmi = true;
@@ -97,8 +99,11 @@ export async function watch(s: Session, o: WatchOptions, signal: AbortSignal, lo
         quota: funds.value,
         lastAlerts: lastAlerts(s.id),
       };
-      const alert = await tick(s, config.script_source, { state, gpus, ctx }, signal, log);
-      if (alert) return { session: s.id, message: alert.message, data: alert.data, ts: alert.ts };
+      const alert = await tick(s, config.script_source, { state, gpus, ctx }, files, signal, log);
+      if (alert) {
+        const downloads = await files.settle();
+        return { session: s.id, message: alert.message, data: alert.data, ts: alert.ts, ...(downloads.length && { downloads }) };
+      }
       failures = 0;
     } catch (e) {
       signal.throwIfAborted();
@@ -131,6 +136,7 @@ async function tick(
   s: Session,
   script: string,
   values: { state: unknown; gpus: GpuStat[]; ctx: unknown },
+  files: ReturnType<typeof watchFiles>,
   signal: AbortSignal,
   log: (m: string) => void,
 ): Promise<Alert | undefined> {
@@ -166,6 +172,13 @@ async function tick(
       status: Host.fn(([text]) => {
         if (!raised) setProgress(s.id, { status: String(text ?? "") });
       }),
+      download: Host.fn(([remote, local]) => {
+        if (raised) return;
+        if (typeof remote !== "string" || typeof local !== "string" || !remote || !local) throw new Error("download(remote, local) needs two paths");
+        files.download(remote, local);
+      }),
+      // Gives up just before the script's own limit, so a slow file costs no tick.
+      media: Host.fn(([remote]) => files.media(String(remote), deadline - 2000), { type: "async" }),
       alert: Host.fn(([msg, data]) => {
         if (raised) return;
         raised = { ts: Date.now(), message: String(msg), data: data ?? null };

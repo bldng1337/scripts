@@ -1,8 +1,11 @@
 // `gpu webui`: the on-demand human dashboard. Artifacts are agent-written HTML, so
 // they only ever run in an opaque origin (sandbox without allow-same-origin).
 
+import { join } from "path";
+
 import { db, getSession, lastAlerts, listSessions } from "./db";
 import { publicSession } from "./lifecycle";
+import { MEDIA_DIR, MEDIA_TYPES } from "./watch-files";
 import page from "./webui.html" with { type: "text" };
 
 const HISTORY = 500;
@@ -71,6 +74,16 @@ function artifact(sessionId: string): Response {
   });
 }
 
+/** Files that watch scripts stored with media(). Named by content, so they never change. */
+async function media(name: string): Promise<Response> {
+  const type = MEDIA_TYPES[name.split(".")[1]!];
+  const file = Bun.file(join(MEDIA_DIR, name));
+  if (!type || !(await file.exists())) return new Response("Not found", { status: 404 });
+  return new Response(file, {
+    headers: { "content-type": type, "x-content-type-options": "nosniff", "content-security-policy": "sandbox", "cache-control": "max-age=31536000, immutable" },
+  });
+}
+
 export function serve(port: number) {
   return Bun.serve({
     port,
@@ -83,6 +96,8 @@ export function serve(port: number) {
       if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") return new Response("Forbidden", { status: 403 });
       if (url.pathname === "/") return new Response(page as unknown as string, { headers: { "content-type": "text/html; charset=utf-8" } });
       if (url.pathname === "/api/sessions") return Response.json(overview());
+      const stored = /^\/media\/([0-9a-f]{64}\.[a-z0-9]+)$/.exec(url.pathname);
+      if (stored) return media(stored[1]!);
       const m = /^\/api\/sessions\/([^/]+)\/(stream|artifact)$/.exec(url.pathname);
       if (!m) return new Response("Not found", { status: 404 });
       const id = decodeURIComponent(m[1]!);

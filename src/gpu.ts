@@ -289,7 +289,13 @@ the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.
                       progress bar with ETA in the web UI and \`gpu sessions\`
   status(text)        just the status line, e.g. "downloading dataset"
   publish(json)       store a snapshot for a page made with \`gpu ui set\`
-  alert(msg, data?)   end the watch: prints { session, message, data, ts } and exits 0
+  download(remote, local)
+                      keep a local copy up to date. Runs in the background, skips
+                      unchanged files, writes only below the current folder
+  await media(remote) store an image, audio or video file (10 MB at most) and get
+                      its URL to publish() for a page, or null if it is not there yet
+  alert(msg, data?)   end the watch: waits for the downloads, prints
+                      { session, message, data, ts, downloads? } and exits 0
 console.log goes to stderr. --repeat resumes the session's last watch; other flags
 override what was saved. Three failed ticks in a row (probe not exiting 0 with JSON,
 script error) end the watch with exit code 9. ctx.session.progress is what earlier
@@ -327,7 +333,8 @@ only for more than that, such as charts. Libraries load from a CDN, for example
 https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js (and uPlot.min.css).
 The page runs in a sandboxed iframe and receives, on load and after each publish():
   addEventListener("message", (e) => { if (e.data.type === "snapshot") draw(e.data.latest, e.data.history) })
-latest and the history items (oldest first, up to 500) are { ts, payload }; latest is null at first.`,
+latest and the history items (oldest first, up to 500) are { ts, payload }; latest is null at first.
+URLs from media() work as they are: <img src="/media/...">.`,
     options: { stdin: flag },
     args: [1, 2],
     async run([id, file], v) {

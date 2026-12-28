@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS alerts (id INTEGER PRIMARY KEY AUTOINCREMENT, session
 CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, ts INTEGER, payload_json TEXT);
 CREATE TABLE IF NOT EXISTS progress (session_id TEXT PRIMARY KEY, done REAL, total REAL, status TEXT, start_done REAL, started_at INTEGER, changed_at INTEGER, updated_at INTEGER);
 CREATE TABLE IF NOT EXISTS gpu_load (session_id TEXT PRIMARY KEY, ts INTEGER, gpus_json TEXT);
+CREATE TABLE IF NOT EXISTS downloads (session_id TEXT, remote TEXT, local TEXT, path TEXT, version TEXT, PRIMARY KEY (session_id, remote, local));
 CREATE TABLE IF NOT EXISTS artifacts (session_id TEXT PRIMARY KEY, html TEXT, updated_at INTEGER);
 CREATE TABLE IF NOT EXISTS local_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, pid INTEGER, label TEXT, created_at INTEGER);
 CREATE TABLE IF NOT EXISTS feedback (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, kind TEXT, session_id TEXT, cmd TEXT, message TEXT);

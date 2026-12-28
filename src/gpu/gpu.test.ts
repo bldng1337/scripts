@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -60,8 +60,9 @@ const env = {
   GPU_SSH_KEY: join(home, "key"),
 };
 
-async function gpu(...args: string[]) {
-  const p = Bun.spawn([process.execPath, join(import.meta.dir, "..", "gpu.ts"), ...args], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+const gpu = (...args: string[]) => gpuIn(process.cwd(), ...args);
+async function gpuIn(cwd: string, ...args: string[]) {
+  const p = Bun.spawn([process.execPath, join(import.meta.dir, "..", "gpu.ts"), ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { out, err, code, json: () => JSON.parse(out) };
 }
@@ -210,6 +211,35 @@ test("cost is price times lifetime, and unknown rather than wrong", async () => 
   expect(costSoFar({ ...s, meta: { dph_total: null } })).toBeNull();
   expect(costSoFar({ ...s, meta: { dph_total: 0.5, start_unknown: true } })).toBeNull();
 });
+
+test("watch scripts download files once per version and store media", async () => {
+  const remote = join(home, "remote").replaceAll("\\", "/");
+  const cwd = join(home, "work");
+  for (const d of [remote, cwd]) mkdirSync(d);
+  writeFileSync(`${remote}/last.pt`, "one");
+  writeFileSync(`${remote}/a.png`, "pixels");
+  const code = `download("${remote}/last.pt", "out/"); download("${remote}/none.pt", "out/");
+    alert("x", [await media("${remote}/a.png"), await media("${remote}/none.png")]); download("${remote}/a.png", "late")`;
+  const run = () => gpuIn(cwd, "watch", "local", "--code", code);
+
+  const first = await run();
+  const saved = join(cwd, "out", "last.pt");
+  expect(first.json().downloads).toEqual([
+    { remote: `${remote}/last.pt`, path: saved, bytes: 3 },
+    { remote: `${remote}/none.pt`, error: "no such file" },
+  ]);
+  expect(first.json().data).toEqual([expect.stringMatching(/^\/media\/[0-9a-f]{64}\.png$/), null]);
+  expect(readFileSync(join(home, first.json().data[0]), "utf8")).toBe("pixels");
+  expect(first.err).toContain("downloaded");
+  expect((await run()).err).not.toContain("downloaded");
+  writeFileSync(`${remote}/last.pt`, "second");
+  expect((await run()).err).toContain("downloaded");
+  expect(readFileSync(saved, "utf8")).toBe("second");
+
+  const outside = await gpuIn(cwd, "watch", "local", "--interval", "1s", "--code", `download("${remote}/last.pt", "../evil")`);
+  expect(outside.code).toBe(9);
+  expect(existsSync(join(home, "evil"))).toBe(false);
+}, 30_000);
 
 test("downloads resume after drops and never promote corrupt data", async () => {
   const { download } = await import("./transfer");
