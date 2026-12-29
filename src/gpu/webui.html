@@ -120,7 +120,7 @@ function renderRaw() {
 
 function sidebarStatus(s) {
   const line = el("sub", "");
-  line.append(Object.assign(document.createElement("span"), { className: s.status === "running" ? "live" : "", textContent: s.status }));
+  line.append(Object.assign(document.createElement("span"), { className: s.status === "running" || s.status.startsWith("busy:") ? "live" : "", textContent: s.status }));
   const gpus = load(s).filter((g) => g.util_pct !== null);
   const busy = gpus.length && `GPU ${Math.round(gpus.reduce((sum, g) => sum + g.util_pct, 0) / gpus.length)}%`;
   line.append([busy, cost(s)].filter(Boolean).map((t) => ` · ${t}`).join(""));

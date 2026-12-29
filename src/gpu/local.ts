@@ -145,6 +145,12 @@ export function localQueue(): QueueEntry[] {
   });
 }
 
+/** What to show as the local GPU's status: the session itself is always `running`. */
+export function localState(): string {
+  const head = localQueue()[0];
+  return head ? `busy: ${head.label}` : "idle";
+}
+
 /** Waits for the turn, runs `argv` on inherited stdio, and returns its exit code. */
 export async function queuedRun(label: string, argv: string[]): Promise<number> {
   const bin = Bun.which(argv[0]!);

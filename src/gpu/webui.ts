@@ -5,6 +5,7 @@ import { join } from "path";
 
 import { db, getSession, lastAlerts, listSessions } from "./db";
 import { publicSession } from "./lifecycle";
+import { localState } from "./local";
 import { MEDIA_DIR, MEDIA_TYPES } from "./watch-files";
 import page from "./webui.html" with { type: "text" };
 
@@ -57,7 +58,7 @@ function overview() {
     db().query<{ session_id: string; updated_at: number }, []>("SELECT session_id, updated_at FROM artifacts").all().map((a) => [a.session_id, a.updated_at]),
   );
   return listSessions()
-    .map((s) => ({ ...publicSession(s), artifact_at: updated.get(s.id) ?? null, alerts: lastAlerts(s.id, 5) }))
+    .map((s) => ({ ...publicSession(s), ...(s.id === "local" && { status: localState() }), artifact_at: updated.get(s.id) ?? null, alerts: lastAlerts(s.id, 5) }))
     .sort((a, b) => Number(!!a.stopped_at) - Number(!!b.stopped_at) || b.created_at - a.created_at);
 }
 

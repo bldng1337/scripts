@@ -11,7 +11,7 @@ import { Runtime } from "psychoscript";
 import { db, type getLoad, type getProgress, STATE_DIR } from "./gpu/db";
 import { asGpuError, EXIT, GpuError, usage } from "./gpu/errors";
 import { acquire, findOffers, providers, quota, requireSession, sessions, stopSession, TIER_NAMES, type Tier } from "./gpu/lifecycle";
-import { queuedRun } from "./gpu/local";
+import { localState, queuedRun } from "./gpu/local";
 import { capture, gitRoot } from "./gpu/proc";
 import { download, sha256File } from "./gpu/transfer";
 import type { Offer, Session } from "./gpu/types";
@@ -233,7 +233,7 @@ the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.
       emit(v.json, r, () =>
         table([
           ["ID", "LABEL", "STATUS", "GPU", "$/H", "COST", "LOAD", "PROGRESS"],
-          ...r.sessions.map((s) => [s.id, s.label ?? "-", s.status, String(s.meta.gpu ?? "-"), s.id === "local" ? "$0" : usd(s.meta.dph_total), s.id === "local" ? "$0" : usd(s.cost_usd), loadText(s.load), progressText(s.progress)]),
+          ...r.sessions.map((s) => [s.id, s.label ?? "-", s.id === "local" ? localState() : s.status, String(s.meta.gpu ?? "-"), s.id === "local" ? "$0" : usd(s.meta.dph_total), s.id === "local" ? "$0" : usd(s.cost_usd), loadText(s.load), progressText(s.progress)]),
         ]),
       );
     },
@@ -358,8 +358,10 @@ URLs from media() work as they are: <img src="/media/...">.`,
       try {
         server = serve(port);
       } catch (e: any) {
-        if (e.code === "EADDRINUSE") throw new GpuError("UNAVAILABLE", `Port ${port} is in use; pick another with --port.`);
-        throw e;
+        if (e.code !== "EADDRINUSE") throw e;
+        // Often a webui left running in a forgotten terminal, so say where to look.
+        const url = `http://127.0.0.1:${port}/`;
+        throw new GpuError("UNAVAILABLE", `Port ${port} is in use. If that is a webui you already started, open ${url}\nOtherwise pick another port with --port.`, { url });
       }
       emit(v.json, { url: server.url.href }, () => server.url.href);
       await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));

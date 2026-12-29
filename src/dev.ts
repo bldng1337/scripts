@@ -1,10 +1,11 @@
 #!/usr/bin/env bun
-// dev — lightweight project management tool (init / clone / fork under DEV_ROOT).
+// dev — lightweight project management tool (init / clone / fork / check under DEV_ROOT).
 
 import { $ } from "bun";
 import { existsSync } from "fs";
 import { basename, join } from "path";
 
+import { checkProject, checkProjects, describeRefs, pushProject } from "./check";
 import { config } from "./config";
 import { resolveUser, withUser } from "./gh";
 import { c, die, log, parseArgs, parseGithubSlug, success, warn } from "./utils";
@@ -19,6 +20,7 @@ ${c.bold("Usage:")}
   dev init <name> [--local] [--public] [--user <github-username>]
   dev clone <url> [--user <github-username>]
   dev fork <url|owner/repo> [--user <github-username>]
+  dev check [--push]
 
 ${c.bold("Commands:")}
   ${c.bold("init <name>")}     Initialise a new project under ${DEV_ROOT}\\<name>
@@ -35,6 +37,13 @@ ${c.bold("Commands:")}
                    repos are public automatically.
     --user <name>    Account to fork under (default: ${DEFAULT_USER})
 
+  ${c.bold("check")}           Check every folder in ${DEV_ROOT}: is it a git repo, does it
+                   have uncommitted changes, are all branches pushed?
+                   Works offline, against the last known state of the remotes.
+                   Exits with 1 if any folder needs attention.
+    --push           Push all unpushed commits on every branch first (never
+                     forces, never commits). Branches without an upstream get one.
+
 ${c.bold("Examples:")}
   dev init my-app
   dev init my-app --public --user workaccount
@@ -43,6 +52,8 @@ ${c.bold("Examples:")}
   dev clone https://github.com/user/repo.git --user workaccount
   dev fork https://github.com/danReynolds/tailscale_dart
   dev fork danReynolds/tailscale_dart --user workaccount
+  dev check
+  dev check --push
 `);
   process.exit(0);
 }
@@ -223,6 +234,46 @@ async function cmdFork(raw: string[]) {
   success(`Fork ready at: ${targetPath}`);
 }
 
+async function cmdCheck(raw: string[]) {
+  const { positional, flags } = parseArgs(raw, { flags: ["--push"] });
+  if (positional.length) die("Unexpected argument.\n  Usage: dev check [--push]");
+  if (!existsSync(DEV_ROOT)) die(`dev_root does not exist: ${DEV_ROOT}`);
+
+  let reports = await checkProjects(DEV_ROOT);
+
+  if (flags.has("--push")) {
+    const pending = reports.filter((r) => r.unpushed.length).length;
+    log(pending ? `Pushing ${pending} project(s)…` : "Nothing to push.");
+    reports = await Promise.all(
+      reports.map(async (report) => {
+        if (!report.unpushed.length) return report;
+        const { pushed, failed } = await pushProject(DEV_ROOT, report);
+        if (pushed.length) success(`${c.bold(report.name)} pushed: ${describeRefs(pushed)}`);
+        for (const f of failed) warn(`${c.bold(report.name)} ${f.label} not pushed: ${f.error}`);
+        return checkProject(DEV_ROOT, report.name);
+      }),
+    );
+    console.log();
+  }
+
+  const width = Math.max(0, ...reports.map((r) => r.name.length));
+
+  for (const { name, isRepo, issues } of reports) {
+    const mark = !issues.length ? c.green("✔") : isRepo ? c.yellow("⚠") : c.red("✖");
+    const detail = issues.length ? issues.join(" · ") : c.dim("clean, pushed");
+    console.log(`${mark} ${c.bold(name.padEnd(width))}  ${detail}`);
+  }
+
+  const flagged = reports.filter((r) => r.issues.length).length;
+  console.log();
+  if (flagged) {
+    warn(`${flagged} of ${reports.length} folders need attention.`);
+    process.exitCode = 1;
+  } else {
+    success(`All ${reports.length} folders are committed and pushed.`);
+  }
+}
+
 // ─── Entry point ───────────────────────────────────────────────────────────
 
 const [, , command, ...rest] = process.argv;
@@ -238,6 +289,9 @@ switch (command) {
     break;
   case "fork":
     await cmdFork(rest);
+    break;
+  case "check":
+    await cmdCheck(rest);
     break;
   default:
     die(`Unknown command: "${command}"\nRun \`dev --help\` for usage.`);
