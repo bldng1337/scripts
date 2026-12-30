@@ -72,7 +72,11 @@ export const TIER_NAMES = Object.keys(TIERS) as Tier[];
 
 const tierOf = (mib: number): Tier | null => TIER_NAMES.find((t) => mib >= TIERS[t][0] && mib <= TIERS[t][1]) ?? null;
 
+export const OFFER_PROVIDERS = ["vast", "colab"] as const;
+
 export interface OfferQuery {
+  /** Ask only this one; all of them without it. */
+  provider?: (typeof OFFER_PROVIDERS)[number];
   vram?: number;
   tier?: Tier;
   disk: number;
@@ -104,10 +108,13 @@ export async function findOffers(q: OfferQuery): Promise<{ offers: Offer[]; erro
       errors.push(failure(p, e));
       return [];
     });
-  const offers = (await Promise.all([attempt("vast", () => fromVast(q, min, hi)), attempt("colab", () => fromColab(q, min, hi))])).flat();
+  const sources = { vast: fromVast, colab: fromColab };
+  const asked = OFFER_PROVIDERS.filter((p) => !q.provider || p === q.provider);
+  const offers = (await Promise.all(asked.map((p) => attempt(p, () => sources[p](q, min, hi))))).flat();
   // An empty list because nobody answered is a failure, not "no offers".
-  if (errors.length === 2) {
-    throw new GpuError(errors.every((e) => e.code === "AUTH") ? "AUTH" : "PROVIDER", "No provider answered.", { errors });
+  if (errors.length === asked.length) {
+    const text = asked.length === 1 ? errors[0]!.message : "No provider answered.";
+    throw new GpuError(errors.every((e) => e.code === "AUTH") ? "AUTH" : "PROVIDER", text, { errors });
   }
   for (const o of offers) {
     o.rank_score = rankScore(o, q.hours);

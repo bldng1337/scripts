@@ -4,7 +4,7 @@
 
 import { Host, Runtime } from "psychoscript";
 
-import { clearProgress, db, lastAlerts, setLoad, setProgress, type Alert } from "./db";
+import { clearMemory, clearProgress, db, getMemory, lastAlerts, setLoad, setMemory, setProgress, type Alert } from "./db";
 import { asGpuError, GpuError, message, usage } from "./errors";
 import { sleep } from "./http";
 import { providers, publicSession, quota } from "./lifecycle";
@@ -56,8 +56,11 @@ export async function watch(s: Session, o: WatchOptions, signal: AbortSignal, lo
     .query("INSERT OR REPLACE INTO watch_configs VALUES (?, ?, ?, ?, ?)")
     .run(s.id, config.interval_ms, config.probe_cmd, config.script_source, Date.now());
 
-  // A new watch is about a new job, so the last one's bar must not linger.
-  if (!o.repeat) clearProgress(s.id);
+  // A new watch is about a new job, so nothing of the last one may linger.
+  if (!o.repeat) {
+    clearProgress(s.id);
+    clearMemory(s.id);
+  }
 
   const files = watchFiles(s, signal, log);
   const startedAt = Date.now();
@@ -98,6 +101,7 @@ export async function watch(s: Session, o: WatchOptions, signal: AbortSignal, lo
         session: publicSession(s),
         quota: funds.value,
         lastAlerts: lastAlerts(s.id),
+        memory: getMemory(s.id),
       };
       const alert = await tick(s, config.script_source, { state, gpus, ctx }, files, signal, log);
       if (alert) {
@@ -171,6 +175,9 @@ async function tick(
       }),
       status: Host.fn(([text]) => {
         if (!raised) setProgress(s.id, { status: String(text ?? "") });
+      }),
+      remember: Host.fn(([value]) => {
+        if (!raised) setMemory(s.id, value);
       }),
       download: Host.fn(([remote, local]) => {
         if (raised) return;

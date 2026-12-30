@@ -13,6 +13,7 @@ export const STATE_DIR = process.env.GPU_CLI_HOME || join(homedir(), ".local", "
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, provider TEXT, label TEXT, status TEXT, conn_json TEXT, meta_json TEXT, created_at INTEGER, stopped_at INTEGER);
 CREATE TABLE IF NOT EXISTS watch_configs (session_id TEXT PRIMARY KEY, interval_ms INTEGER, probe_cmd TEXT, script_source TEXT, updated_at INTEGER);
+CREATE TABLE IF NOT EXISTS watch_memory (session_id TEXT PRIMARY KEY, json TEXT);
 CREATE TABLE IF NOT EXISTS alerts (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, ts INTEGER, message TEXT, data_json TEXT);
 CREATE TABLE IF NOT EXISTS snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, ts INTEGER, payload_json TEXT);
 CREATE TABLE IF NOT EXISTS progress (session_id TEXT PRIMARY KEY, done REAL, total REAL, status TEXT, start_done REAL, started_at INTEGER, changed_at INTEGER, updated_at INTEGER);
@@ -80,6 +81,20 @@ export function markStopped(id: string, status = "stopped") {
   db()
     .query("UPDATE sessions SET status = ?, stopped_at = COALESCE(stopped_at, ?), conn_json = '{}' WHERE id = ?")
     .run(status, Date.now(), id);
+}
+
+/** What a watch script keeps from one tick to the next, also across --repeat. */
+export function setMemory(sessionId: string, value: unknown) {
+  db().query("INSERT OR REPLACE INTO watch_memory VALUES (?, ?)").run(sessionId, JSON.stringify(value ?? {}));
+}
+
+export function getMemory(sessionId: string): unknown {
+  const row = db().query<{ json: string }, [string]>("SELECT json FROM watch_memory WHERE session_id = ?").get(sessionId);
+  return row ? JSON.parse(row.json) : {};
+}
+
+export function clearMemory(sessionId: string) {
+  db().query("DELETE FROM watch_memory WHERE session_id = ?").run(sessionId);
 }
 
 export interface Alert {

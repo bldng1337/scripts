@@ -91,6 +91,15 @@ test("offers merges and ranks providers, with runway from `credit`", async () =>
   expect(query).toMatchObject({ verified: { eq: true }, rentable: { eq: true }, direct_port_count: { gte: 1 } });
 });
 
+test("offers --provider asks only that provider", async () => {
+  const from = calls.length;
+  const { json, code } = await gpu("offers", "--provider", "colab", "--json");
+  expect(code).toBe(0);
+  expect(json().offers.map((o: any) => o.id)).toEqual(["colab:gpu-l4-highmem"]);
+  expect(calls.slice(from).some((c) => c.path.startsWith("/vast/"))).toBe(false);
+  expect((await gpu("offers", "--provider", "aws")).code).toBe(2);
+});
+
 test("preemptible offers rank worse the longer the job is", async () => {
   const { rankScore } = await import("./lifecycle");
   const colab = { dph_total: 0.3, preemptible: true, reliability: null, max_hours: 12 };
@@ -127,6 +136,34 @@ test("exec local does not alter escapes in the command", async () => {
   const r = await gpu("exec", "local", "--cmd", String.raw`printf '%s|' 'a\\b' 'c\d' "q\"r" \\ '*'`);
   expect(r.out).toBe(String.raw`a\\b|c\d|q"r|\|*|`);
 });
+
+test("exec --script runs a local file as it is, whatever Windows did to it", async () => {
+  const file = join(home, "job.sh");
+  writeFileSync(file, "\uFEFF" + String.raw`printf '%s|' --lr "a 'b' \"c\"" 'x\\y'
+cat <<'END'
+{"k": "$HOME"}
+END
+exit 7
+`.replaceAll("\n", "\r\n"));
+  const r = await gpu("exec", "local", "--script", file);
+  expect([r.code, r.out]).toEqual([7, String.raw`--lr|a 'b' "c"|x\\y|{"k": "$HOME"}` + "\n"]);
+
+  const job = (await gpu("exec", "local", "--script", file, "--detach", "--json")).json();
+  for (let i = 0; i < 100 && !existsSync(job.exit_file); i++) await Bun.sleep(50);
+  await Bun.sleep(100);
+  expect([readFileSync(job.exit_file, "utf8").trim(), readFileSync(job.log, "utf8")]).toEqual(["7", r.out]);
+
+  writeFileSync(join(home, "big.sh"), "#".repeat(17 * 1024));
+  const [both, none, big, split] = await Promise.all([
+    gpu("exec", "local", "--cmd", "ls", "--script", file),
+    gpu("exec", "local"),
+    gpu("exec", "local", "--script", join(home, "big.sh")),
+    gpu("exec", "local", "--cmd", "python t.py --name a", "b --lr 1"), // what Windows PowerShell makes of "a b"
+  ]);
+  expect([both.code, none.code, big.code, split.code]).toEqual([2, 2, 2, 2]);
+  expect(big.err).toContain("gpu upload");
+  expect(split.err).toContain("--script");
+}, 20_000);
 
 test("local run is first come, first served and evicts crashed holders", async () => {
   const { Database } = await import("bun:sqlite");
@@ -180,6 +217,128 @@ test("watch progress shows up in sessions with an ETA, and a new watch clears it
   expect(bad.code).toBe(9);
   expect(bad.err).toContain("needs numbers, got [null,10]");
 }, 20_000);
+
+test("watch scripts remember values between ticks and across --repeat, but not into a new watch", async () => {
+  const code = `const n = (ctx.memory.n ?? 0) + 1; remember({ n }); if (n % 2 === 0) { alert("n", n); remember({ n: 99 }); }`;
+  expect((await gpu("watch", "local", "--interval", "1s", "--code", code)).json().data).toBe(2);
+  expect((await gpu("watch", "local", "--repeat")).json().data).toBe(4);
+  expect((await gpu("watch", "local", "--interval", "1s", "--code", code)).json().data).toBe(2);
+}, 20_000);
+
+// The skill's own watch script, on a simulated clock with one tick per minute.
+const MINUTE = 60_000;
+const BUSY = { index: 0, name: "X", util_pct: 90, vram_used_mb: 9000 };
+const EMPTY = { ...BUSY, util_pct: 0, vram_used_mb: 3 };
+type SimTick = { step: number | null; gpus?: object[]; exit?: number | null };
+
+async function skillWatch(set: Record<string, number> = {}) {
+  const { Host, Runtime } = await import("psychoscript");
+  let source = readFileSync(join(import.meta.dir, "../../.agents/skills/gpu/assets/watch.js"), "utf8");
+  for (const [name, value] of Object.entries(set)) {
+    const changed = source.replace(new RegExp(`^const ${name} = [^;]+;`, "m"), `const ${name} = ${value};`);
+    if (changed === source) throw new Error(`no constant ${name}`);
+    source = changed;
+  }
+  let [now, started, memory, bar] = [1e12, 1e12, {} as any, null as any];
+  const lastAlerts: { ts: number; message: string; data: any }[] = [];
+  const nothing = Host.fn(() => {});
+  return {
+    /** Like `gpu watch --repeat` after nobody watched for a while. */
+    repeat(minutes: number) {
+      started = now += minutes * MINUTE;
+    },
+    /** One minute passes; returns the alert's message, if any. */
+    async tick({ step, gpus = [BUSY], exit = null }: SimTick): Promise<string | undefined> {
+      now += MINUTE;
+      let raised: string | undefined;
+      const runtime = Runtime.make({
+        globals: () => ({
+          state: { exit, last: step === null ? null : { step, loss: 0.5 } },
+          gpus: gpus as any,
+          ctx: { now, elapsedSec: (now - started) / 1000, session: { progress: bar, cost_usd: 0 }, lastAlerts: [...lastAlerts], memory },
+          remember: Host.fn(([v]) => void (memory = raised ? memory : JSON.parse(JSON.stringify(v)))),
+          progress: Host.fn(([done]) => {
+            if (!raised) bar = { done, changed_at: bar?.done === done ? bar.changed_at : now };
+          }),
+          status: Host.fn(() => void (bar ??= { done: null, changed_at: now })),
+          alert: Host.fn(([message, data]) => {
+            if (raised) return;
+            raised = String(message);
+            lastAlerts.unshift({ ts: now, message: raised, data });
+          }),
+          publish: nothing,
+          download: nothing,
+          media: nothing,
+        }),
+      });
+      const r = await runtime.execute(source);
+      if (!r.ok) throw new Error(r.error.message);
+      return raised;
+    },
+    /** Ticks until an alert, or the end of the list. */
+    async run(ticks: SimTick[]) {
+      for (const [i, t] of ticks.entries()) {
+        const message = await this.tick(t);
+        if (message) return { message, after: i + 1, data: lastAlerts[0]!.data };
+      }
+      return null;
+    },
+  };
+}
+/** `n` ticks that each move `by` steps on from `from`. */
+const steps = (n: number, from: number, by: number, more: Partial<SimTick> = {}) => Array.from({ length: n }, (_, i) => ({ step: from + (i + 1) * by, ...more }));
+
+test("skill watch: alerts once when every GPU sits empty while the job runs", async () => {
+  const w = await skillWatch();
+  // Installing, before the first metrics line, is not idling.
+  expect(await w.run(Array(8).fill({ step: null, gpus: [EMPTY] }))).toBeNull();
+  // Short gaps, one busy card of two, and held memory are all fine.
+  expect(await w.run([...steps(4, 0, 10, { gpus: [EMPTY] }), ...steps(1, 40, 10), ...steps(4, 50, 10, { gpus: [EMPTY] })])).toBeNull();
+  expect(await w.run(steps(8, 90, 10, { gpus: [EMPTY, BUSY] }))).toBeNull();
+  expect(await w.run(steps(8, 170, 10, { gpus: [{ ...EMPTY, vram_used_mb: 9000 }] }))).toBeNull();
+  // A tick without readings neither starts nor ends it.
+  const idle = await w.run([...steps(2, 250, 10, { gpus: [EMPTY] }), ...steps(1, 270, 10, { gpus: [] }), ...steps(5, 280, 10, { gpus: [EMPTY] })]);
+  expect(idle).toMatchObject({ message: "gpu idle", after: 5, data: { idle_min: 4 } });
+  w.repeat(1);
+  expect(await w.run(steps(8, 300, 10, { gpus: [EMPTY] }))).toBeNull();
+  // Busy again, then idle again: a new incident. A finished job is not one.
+  expect((await w.run([...steps(1, 380, 10), ...steps(8, 390, 10, { gpus: [EMPTY] })]))?.message).toBe("gpu idle");
+  expect((await w.run([{ step: 480, gpus: [EMPTY], exit: 0 }]))?.message).toBe("finished");
+});
+
+test("skill watch: idle time that nobody watched does not count", async () => {
+  const w = await skillWatch();
+  await w.run(steps(2, 0, 10, { gpus: [EMPTY] }));
+  w.repeat(60);
+  expect(await w.run(steps(3, 20, 10, { gpus: [EMPTY] }))).toBeNull();
+  expect((await w.run(steps(1, 50, 10, { gpus: [EMPTY] })))?.message).toBe("gpu idle");
+});
+
+test("skill watch: alerts once when steps get much slower, but not for one slow report", async () => {
+  const w = await skillWatch({ TOTAL_STEPS: 10_000 });
+  expect(await w.run(steps(10, 0, 100))).toBeNull(); // 0.6 s per step
+  // An eval: ten minutes without a step, then normal again.
+  expect(await w.run([...Array(10).fill({ step: 1000 }), ...steps(3, 1000, 100)])).toBeNull();
+  expect(await w.run(steps(6, 1300, 40))).toBeNull(); // 2.5 times slower
+  const slow = await w.run(steps(6, 1540, 10)); // 10 times slower
+  expect(slow).toMatchObject({ message: "too slow", after: 3, data: { sec_per_step: 6, baseline: 0.6 } });
+  expect(slow!.data.eta_hours).toBeCloseTo((8430 * 6) / 3600);
+  w.repeat(5);
+  expect(await w.run(steps(6, 1570, 10))).toBeNull();
+  // Restarted from an earlier checkpoint, at the speed that is now normal.
+  expect(await w.run(steps(10, 500, 10))).toBeNull();
+});
+
+test("skill watch: MAX_SEC_PER_STEP catches a job that is slow from the start", async () => {
+  expect(await (await skillWatch()).run(steps(10, 0, 1))).toBeNull();
+  expect(await (await skillWatch({ MAX_SEC_PER_STEP: 20 })).run(steps(10, 0, 1))).toMatchObject({ message: "too slow", after: 4, data: { baseline: null } });
+});
+
+test("skill watch: still reports stalls and failures", async () => {
+  const w = await skillWatch();
+  expect(await w.run([{ step: 10 }, ...Array(20).fill({ step: 10 })])).toMatchObject({ message: "stalled", after: 17 });
+  expect((await w.tick({ step: 10, exit: 1 }))).toBe("failed with exit code 1");
+});
 
 test("watch hands GPU readings to the script and never fails without them", async () => {
   const r = await gpu("watch", "local", "--code", `alert("x", gpus)`);

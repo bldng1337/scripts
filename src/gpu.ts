@@ -10,7 +10,7 @@ import { Runtime } from "psychoscript";
 
 import { db, type getLoad, type getProgress, STATE_DIR } from "./gpu/db";
 import { asGpuError, EXIT, GpuError, usage } from "./gpu/errors";
-import { acquire, findOffers, providers, quota, requireSession, sessions, stopSession, TIER_NAMES, type Tier } from "./gpu/lifecycle";
+import { acquire, findOffers, OFFER_PROVIDERS, providers, quota, requireSession, sessions, stopSession, TIER_NAMES, type Tier } from "./gpu/lifecycle";
 import { localState, queuedRun } from "./gpu/local";
 import { capture, gitRoot } from "./gpu/proc";
 import { download, sha256File } from "./gpu/transfer";
@@ -102,6 +102,8 @@ interface Command {
   /** Extra lines for `gpu <command> --help`. */
   more?: string;
   options?: Options;
+  /** Added to usage errors, for a mistake that is easy to make and hard to see. */
+  hint?: string;
   /** Accepted number of positional arguments. */
   args: [min: number, max: number];
   run: (args: string[], v: Values, signal: AbortSignal) => Promise<number | void>;
@@ -110,19 +112,39 @@ interface Command {
 const str = { type: "string" } as const;
 const flag = { type: "boolean" } as const;
 
+/** Windows allows 32 K characters per command line, and quoting for ssh makes scripts longer. */
+const SCRIPT_MAX_BYTES = 16 * 1024;
+
+/** The shell code for `exec`. Files written on Windows may have a BOM and CRLF, which bash chokes on. */
+async function shellCode(v: Values): Promise<string> {
+  if ((v.cmd === undefined) === (v.script === undefined)) throw usage('exec needs either --cmd "<shell>" or --script <file>.');
+  if (v.script === undefined) {
+    if (!v.cmd) throw usage("--cmd is empty.");
+    return v.cmd;
+  }
+  const code = (await text(v.script, false, "a script")).replace(/^\uFEFF/, "").replaceAll("\r\n", "\n");
+  if (!code.trim()) throw usage(`${v.script} is empty.`);
+  if (Buffer.byteLength(code) > SCRIPT_MAX_BYTES) {
+    throw usage(`${v.script} is over ${SCRIPT_MAX_BYTES / 1024} KB. Send it with \`gpu upload\` and run it with --cmd "bash <path>".`);
+  }
+  return code;
+}
+
 const COMMANDS: Record<string, Command> = {
   offers: {
-    usage: "offers [--vram <gb>] [--tier budget|balanced|fast] [--disk <gb>] [--min-down <mbps>] [--max-dph <usd>] [--estimated-hours <h>] [--limit <n>] [--json]",
+    usage: "offers [--provider vast|colab] [--vram <gb>] [--tier budget|balanced|fast] [--disk <gb>] [--min-down <mbps>] [--max-dph <usd>] [--estimated-hours <h>] [--limit <n>] [--json]",
     about: "Rank rentable single-GPU offers, cheapest expected cost first",
     more: `Tiers by VRAM: budget 12-16 GB, balanced 24 GB, fast 40-80+ GB. --vram is a minimum.
 rank_score is the hourly price raised by the risk of losing the machine; with
 --estimated-hours that risk grows (Colab is preemptible) and offers your funds
 cannot cover sort last. --limit (default 25) never hides a provider's best three. Pass the next ids to \`gpu acquire --fallback\`.`,
-    options: { vram: str, tier: str, disk: str, "min-down": str, "max-dph": str, "estimated-hours": str, limit: str },
+    options: { provider: str, vram: str, tier: str, disk: str, "min-down": str, "max-dph": str, "estimated-hours": str, limit: str },
     args: [0, 0],
     async run(_, v) {
       if (v.tier && !TIER_NAMES.includes(v.tier)) throw usage(`--tier must be one of ${TIER_NAMES.join(", ")}.`);
+      if (v.provider !== undefined && !OFFER_PROVIDERS.includes(v.provider)) throw usage(`--provider must be one of ${OFFER_PROVIDERS.join(", ")}.`);
       const { offers, errors } = await findOffers({
+        provider: v.provider,
         vram: number(v, "vram"),
         tier: v.tier as Tier | undefined,
         disk: number(v, "disk", { min: 1 }) ?? 40,
@@ -132,7 +154,7 @@ cannot cover sort last. --limit (default 25) never hides a provider's best three
       });
       const keep = new Set(offers.slice(0, number(v, "limit", { min: 1, int: true }) ?? 25));
       // Vast alone can fill any list, so each provider's best few always show.
-      for (const p of ["vast", "colab"]) for (const o of offers.filter((o) => o.provider === p).slice(0, 3)) keep.add(o);
+      for (const p of OFFER_PROVIDERS) for (const o of offers.filter((o) => o.provider === p).slice(0, 3)) keep.add(o);
       const shown = offers.filter((o) => keep.has(o));
       for (const e of errors) log(`${e.provider} skipped: ${e.message}`);
       emit(v.json, { offers: shown, total: offers.length, errors }, () => (shown.length ? offerTable(shown) : "No matching offers."));
@@ -194,27 +216,31 @@ of time is destroyed before the next --fallback is tried. --disk (default 40) an
   },
 
   exec: {
-    usage: 'exec <session> --cmd "<shell>" [--detach] [--json]',
-    about: "Run a shell command on a session and exit with its exit code",
-    more: `stdin is empty. Streams output live, or with --json returns {exit_code, stdout, stderr}
+    usage: 'exec <session> --cmd "<shell>" | --script <file> [--detach] [--json]',
+    about: "Run a shell command, or a local shell script, on a session and exit with its exit code",
+    more: `--script sends a shell script from this machine (16 KB at most) and runs it without
+leaving a copy. No local shell sees its text, so prefer it whenever the command has
+quotes in it: Windows PowerShell breaks those apart, even inside '...'.
+stdin is empty. Streams output live, or with --json returns {exit_code, stdout, stderr}
 at the end. --detach returns {job_id, log, exit_file} at once; exit_file appears when
 the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.`,
-    options: { cmd: str, detach: flag },
+    options: { cmd: str, script: str, detach: flag },
+    hint: "If the command was one quoted string, your shell split it at its inner quotes. Put it in a file and use --script <file>.",
     args: [1, 1],
     async run([id], v, signal) {
-      if (!v.cmd) throw usage('exec needs --cmd "<shell>".');
+      const cmd = await shellCode(v);
       const s = await requireSession(id!);
       const p = providers[s.provider];
       if (v.detach) {
-        const job = { session: s.id, ...(await p.execDetached(s, v.cmd)) };
+        const job = { session: s.id, ...(await p.execDetached(s, cmd)) };
         return emit(v.json, job, () => `job ${job.job_id}\nlog ${job.log}\nexit_file ${job.exit_file ?? "-"}`);
       }
       if (v.json) {
-        const r = await capture((io) => p.exec(s, v.cmd, io), { signal });
+        const r = await capture((io) => p.exec(s, cmd, io), { signal });
         print({ session: s.id, exit_code: r.exitCode, stdout: r.stdout, stderr: r.stderr });
         return r.exitCode;
       }
-      return p.exec(s, v.cmd, {
+      return p.exec(s, cmd, {
         signal,
         onStdout: (chunk) => void process.stdout.write(chunk),
         onStderr: (chunk) => void process.stderr.write(chunk),
@@ -283,11 +309,14 @@ the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.
   state               JSON printed by --probe, or null without one
   gpus                read before every tick, [] without nvidia-smi: [{ index, name,
                       util_pct, vram_used_mb, vram_total_mb, temp_c, power_w }]
-  ctx                 { now, elapsedSec, session, quota, lastAlerts } (newest alert first)
+  ctx                 { now, elapsedSec, session, quota, lastAlerts, memory }
+                      (newest alert first)
   await exec(cmd)     { exitCode, stdout, stderr } from the session
   progress(done, total, status?)
                       progress bar with ETA in the web UI and \`gpu sessions\`
   status(text)        just the status line, e.g. "downloading dataset"
+  remember(json)      keep a value for the next ticks, also after --repeat. It is in
+                      ctx.memory, which is {} at first. Each call replaces it
   publish(json)       store a snapshot for a page made with \`gpu ui set\`
   download(remote, local)
                       keep a local copy up to date. Runs in the background, skips
@@ -432,18 +461,19 @@ async function main(argv: string[]): Promise<number> {
   if (!cmd) throw usage(`Unknown command "${name}". Run \`gpu --help\`.`);
   const rest = argv.slice(name.split(" ").length);
 
+  const hint = cmd.hint ? `\n${cmd.hint}` : "";
   let parsed: { values: Values; positionals: string[] };
   try {
     parsed = parseArgs({ args: rest, options: { ...cmd.options, json: flag, help: { type: "boolean", short: "h" } }, allowPositionals: true });
   } catch (e) {
-    throw usage(`${(e as Error).message}\nUsage: gpu ${cmd.usage}`);
+    throw usage(`${(e as Error).message}\nUsage: gpu ${cmd.usage}${hint}`);
   }
   const { values, positionals } = parsed;
   if (values.help) {
     console.log(`gpu ${cmd.usage}\n\n${cmd.about}.${cmd.more ? `\n\n${cmd.more}` : ""}`);
     return EXIT.OK;
   }
-  if (positionals.length < cmd.args[0] || positionals.length > cmd.args[1]) throw usage(`Usage: gpu ${cmd.usage}`);
+  if (positionals.length < cmd.args[0] || positionals.length > cmd.args[1]) throw usage(`Usage: gpu ${cmd.usage}${positionals.length > cmd.args[1] ? hint : ""}`);
 
   // `local run` forwards signals to its child instead.
   const interrupt = new AbortController();

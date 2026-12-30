@@ -18,7 +18,7 @@ description: Rent, use and monitor GPUs (Vast.ai, Google Colab, local GPU). Use 
 ## Pick a machine
 
 - **Local**: free, so prefer it when the job fits. Agents share it through a queue: always use `gpu local run --label "<name>" -- <cmd...>`, never start GPU work directly. It blocks until the job ends, so run it in the background.
-- **Rented**: compare with `gpu offers --vram 24 --estimated-hours 3 --json`. Give the hours, because Colab can take its machines back at any time and long jobs should weigh that.
+- **Rented**: compare with `gpu offers --vram 24 --estimated-hours 3 --json`. Give the hours, because Colab can take its machines back at any time and long jobs should weigh that. `--provider vast` or `--provider colab` asks only one.
 
 ```bash
 gpu quota                 # funds, and what is already running
@@ -34,8 +34,10 @@ tar czf job.tgz train.py data
 gpu upload $S job.tgz /root/job/
 gpu exec $S --cmd 'cd /root/job && tar xzf job.tgz && pip install -q -r requirements.txt'
 gpu exec $S --cmd 'cd /root/job && python -u train.py' --detach --json   # { job_id, log, exit_file }
+gpu exec $S --script run.sh --detach --json                              # the same, from a local file
 ```
 
+- **Quotes inside the command: use `--script <file>`** instead of `--cmd`. It sends a local shell script (16 KB at most) that no local shell can mangle. Windows PowerShell splits a `--cmd` at its inner quotes, even in `'...'`.
 - Anything longer than a few minutes gets `--detach`. It then survives your shell and your turn. Keep `log` and `exit_file`: the latter appears when the job ends and holds its exit code.
 - Use absolute paths. The starting folder differs between providers.
 - Try a few steps first. That catches crashes cheaply and gives you a real estimate of the total time.
@@ -54,9 +56,13 @@ Copy [assets/watch.js](assets/watch.js) to your working folder, set the constant
 gpu watch $S --interval 60s --script watch.js --probe 'printf "{\"exit\":%s,\"last\":%s}" "$(cat EXIT_FILE 2>/dev/null || echo null)" "$(tail -n1 METRICS.jsonl 2>/dev/null | grep . || echo null)"'
 ```
 
-It shows progress and time left in the dashboard, and alerts when the job ends, stalls, diverges or passes its budget. Writing your own? Cover at least the job **ending, failing and stalling**, or a crash leaves you waiting on a machine that still costs money.
+In Windows PowerShell the quotes in that probe break. Put the `printf` line in a file, `gpu upload` it, and pass `--probe 'bash /root/job/probe.sh'`.
+
+It shows progress and time left in the dashboard, and alerts when the job ends, stalls, diverges, slows down, leaves the GPU idle or passes its budget. Writing your own? Cover at least the job **ending, failing and stalling**, or a crash leaves you waiting on a machine that still costs money.
 
 - List checkpoints and results in `KEEP`. The watch then copies them into the folder it runs in whenever they change, without a tool call. An alert waits for these copies and lists them under `downloads`, with an `error` for any that failed.
+- `gpu idle`: the job runs and has reported metrics, but every GPU was under 5% load and 200 MB for `IDLE_MIN` (4) minutes. It crashed on the GPU, hangs, or fell back to the CPU: read the log. On a `local` GPU that also drives the desktop, raise `IDLE_VRAM_MB` above what the desktop uses, or this never fires.
+- `too slow`: three reports in a row took over `SLOWDOWN` (4) times the baseline, which is the median of the first five, or over `MAX_SEC_PER_STEP`. **Set `MAX_SEC_PER_STEP`** to about 3 times what your trial run took: without it, a job that is slow from the start looks normal. The alert has the new time left, so decide whether the job is still worth its cost.
 - GPU load and memory, cost and time left are recorded without any code. The script also gets them, as `gpus` and `ctx.session`.
 - After an alert the job is still running and nobody is watching. Handle it, then continue with `gpu watch $S --repeat` from the same folder.
 - If your background commands have a time limit, set `CHECK_IN_SEC` below it and use `--repeat` after each check-in.
