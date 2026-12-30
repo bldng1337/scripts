@@ -26,6 +26,7 @@ gpu acquire vast:123 --fallback vast:456,colab:gpu-t4-standard --name llama-lora
 ```
 
 Offers go stale within minutes, so pass a few fallbacks. The session id is `.session.id`. `--disk` (default 40 GB) and `--image` only affect Vast.
+When using Colab, prefer the `L4` tier as the A100 is often unavailable and gets preempted often.
 
 ## Run the job
 
