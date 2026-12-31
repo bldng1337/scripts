@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "os";
 import { join } from "path";
 
-import { createDelay, runnerScript } from "./colab";
+import { colabTier, createDelay, runnerScript } from "./colab";
 
 const home = mkdtempSync(join(tmpdir(), "gpu-cli-test-"));
 
@@ -143,6 +143,49 @@ test("a full Colab is asked again slowly, with a ceiling", async () => {
   expect(t4Requests.length).toBe(2);
   expect(t4Requests[1]! - t4Requests[0]!).toBeGreaterThanOrEqual(3700);
 }, 30_000);
+
+test("the Colab login is renewed before it expires, after a 401 and after a failure", async () => {
+  let [issued, valid, lifetime, down] = [0, "", 3600, false];
+  const google = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      if (new URL(req.url).pathname === "/token") {
+        if (down) return Response.json({ error: "invalid_grant" }, { status: 400 });
+        return Response.json({ access_token: (valid = `t${++issued}`), expires_in: lifetime });
+      }
+      if (req.headers.get("authorization") !== `Bearer ${valid}`) return Response.json({ error: { status: "UNAUTHENTICATED", message: "expired" } }, { status: 401 });
+      return Response.json({ tier: "SUBSCRIPTION_TIER_PRO" });
+    },
+  });
+  const credentials = join(home, "adc.json");
+  writeFileSync(credentials, JSON.stringify({ type: "authorized_user", client_id: "c", client_secret: "s", refresh_token: "r" }));
+  const changed = { COLAB_API_URL: google.url.href, COLAB_TOKEN_URL: `${google.url}token`, GOOGLE_APPLICATION_CREDENTIALS: credentials, COLAB_ACCESS_TOKEN: undefined };
+  const before = Object.fromEntries(Object.keys(changed).map((k) => [k, process.env[k]]));
+  const setEnv = (values: Record<string, string | undefined>) => {
+    for (const [k, v] of Object.entries(values)) v === undefined ? delete process.env[k] : (process.env[k] = v);
+  };
+  setEnv(changed);
+  try {
+    // One token serves parallel and later calls.
+    expect(await Promise.all([colabTier(), colabTier()])).toEqual(["pro", "pro"]);
+    await colabTier();
+    expect(issued).toBe(1);
+    // Ended early by Google: parallel calls that all get a 401 renew it once.
+    [valid, lifetime] = ["", 200];
+    expect(await Promise.all([colabTier(), colabTier()])).toEqual(["pro", "pro"]);
+    expect(issued).toBe(2);
+    // That one lasts under five minutes, so it is replaced without waiting for a 401.
+    down = true;
+    await expect(colabTier()).rejects.toThrow("invalid_grant");
+    [down, lifetime] = [false, 3600];
+    expect(await colabTier()).toBe("pro");
+    expect(issued).toBe(3);
+  } finally {
+    setEnv(before);
+    google.stop(true);
+  }
+});
 
 test("the Colab runner outlasts long jobs, ends when unused, and starts again", async () => {
   const dir = join(home, "runner").replaceAll("\\", "/");

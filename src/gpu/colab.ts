@@ -25,6 +25,7 @@ import type { AcquireOptions, ColabConn, DetachedJob, ExecOptions, Provider, Ses
 import { parseStat, promoteCommand, statCommand, uploadPrepCommand } from "./vast";
 
 const API = () => (process.env.COLAB_API_URL || "https://colaboratory.googleapis.com/v1beta").replace(/\/+$/, "");
+const TOKEN_URL = () => process.env.COLAB_TOKEN_URL || "https://oauth2.googleapis.com/token";
 const SCOPE = "https://www.googleapis.com/auth/colaboratory";
 /** Google asks for under 50 MB per request. */
 export const CHUNK = 32 * 1024 * 1024;
@@ -41,8 +42,28 @@ const IDLE_SEC = 20 * 60;
 interface Auth {
   token: string;
   quotaProject?: string;
+  /** Epoch ms from which on to ask for a new token. */
+  renew_at: number;
 }
-let auth: Promise<Auth> | undefined;
+let auth: { ready: Promise<Auth>; renew_at: number } | undefined;
+
+/** The current login. A token lasts about an hour, but a watch runs for many. */
+function login(): Promise<Auth> {
+  if (auth && Date.now() < auth.renew_at) return auth.ready;
+  // Parallel callers share a request that is still under way.
+  const next = { ready: authenticate(), renew_at: Infinity };
+  auth = next;
+  next.ready.then(
+    (a) => (next.renew_at = a.renew_at),
+    () => forget(next.ready), // a failure must not stick either
+  );
+  return next.ready;
+}
+
+/** Makes the next `login` ask for a new token, unless someone else already did. */
+function forget(used: Promise<Auth>) {
+  if (auth?.ready === used) auth = undefined;
+}
 
 function adcPath(): string {
   if (process.env.GOOGLE_APPLICATION_CREDENTIALS) return process.env.GOOGLE_APPLICATION_CREDENTIALS;
@@ -52,7 +73,7 @@ function adcPath(): string {
 
 async function authenticate(): Promise<Auth> {
   const quotaProject = process.env.GOOGLE_CLOUD_QUOTA_PROJECT;
-  if (process.env.COLAB_ACCESS_TOKEN) return { token: process.env.COLAB_ACCESS_TOKEN, quotaProject };
+  if (process.env.COLAB_ACCESS_TOKEN) return { token: process.env.COLAB_ACCESS_TOKEN, quotaProject, renew_at: Infinity };
 
   const path = adcPath();
   if (!existsSync(path)) {
@@ -66,7 +87,7 @@ async function authenticate(): Promise<Auth> {
   if (c.type !== "authorized_user") {
     throw new GpuError("AUTH", `Colab runtimes belong to a user; ${path} holds "${c.type}" credentials instead.`);
   }
-  const res = await request("https://oauth2.googleapis.com/token", {
+  const res = await request(TOKEN_URL(), {
     method: "POST",
     json: { grant_type: "refresh_token", client_id: c.client_id, client_secret: c.client_secret, refresh_token: c.refresh_token },
   });
@@ -74,15 +95,24 @@ async function authenticate(): Promise<Auth> {
   if (!body.access_token) {
     throw new GpuError("AUTH", `Google refused the saved login: ${body.error_description || body.error || res.status}`);
   }
-  return { token: body.access_token, quotaProject: quotaProject ?? c.quota_project_id };
+  const lifetimeMs = (Number(body.expires_in) || 3600) * 1000;
+  return { token: body.access_token, quotaProject: quotaProject ?? c.quota_project_id, renew_at: Date.now() + lifetimeMs - 5 * 60_000 };
 }
 
 async function api<T = any>(path: string, o: RequestOptions = {}): Promise<T> {
-  const a = await (auth ??= authenticate());
-  const res = await request(API() + path, {
-    ...o,
-    headers: { authorization: `Bearer ${a.token}`, ...(a.quotaProject && { "x-goog-user-project": a.quotaProject }) },
-  });
+  const send = (a: Auth) =>
+    request(API() + path, {
+      ...o,
+      headers: { authorization: `Bearer ${a.token}`, ...(a.quotaProject && { "x-goog-user-project": a.quotaProject }) },
+    });
+  const used = login();
+  let res = await send(await used);
+  // Google can end a token early. One that was handed to us cannot be renewed.
+  if (res.status === 401 && !process.env.COLAB_ACCESS_TOKEN) {
+    await res.body?.cancel();
+    forget(used);
+    res = await send(await login());
+  }
   const body: any = await res.json().catch(() => ({}));
   if (res.ok) return body;
   const e = statusError(body.error ?? { message: `HTTP ${res.status}` }, res.status);
@@ -219,7 +249,7 @@ export async function colabLookup(id: string): Promise<Session | null> {
 export async function colabAcquire(spec: string, o: AcquireOptions): Promise<Session> {
   const key = parseSpecId(spec);
   // Resolve the login first, so a missing one is not recorded as a session.
-  await (auth ??= authenticate());
+  await login();
   // The same two IDs for every attempt: that is what makes a repeat rejoin
   // Google's queue instead of asking for a second runtime.
   const requestId = crypto.randomUUID();
