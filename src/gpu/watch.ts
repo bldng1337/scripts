@@ -99,6 +99,8 @@ async function watchLoop(s: Session, o: WatchOptions, signal: AbortSignal, log: 
         return [];
       }
       setLoad(s.id, gpus);
+      // A run's readings are also those of the machine it runs on.
+      if (s.provider === "local") setLoad("local", gpus);
       smiError = "";
       return gpus;
     } catch (e) {

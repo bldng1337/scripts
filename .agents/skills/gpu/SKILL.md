@@ -17,7 +17,7 @@ description: Rent, use and monitor GPUs (Vast.ai, Google Colab, local GPU). Use 
 
 ## Pick a machine
 
-- **Local**: free, so prefer it when the job fits. Agents share it through a queue: always use `gpu local run --label "<name>" -- <cmd...>`, never start GPU work directly. It blocks until the job ends, so run it in the background.
+- **Local**: free, so prefer it when the job fits. Agents share it through a queue: always use `gpu local run --label "<name>" -- <cmd...>`, never start GPU work directly. It blocks until the job ends, so run it in the background. Each run is a session of its own, such as `local:12`: it prints that id on stderr when it starts, and `gpu sessions` lists it. Use the id with `gpu watch` and `gpu ui set`.
 - **Rented**: compare with `gpu offers --vram 24 --estimated-hours 3 --json`. Give the hours, because Colab can take its machines back at any time and long jobs should weigh that. `--provider vast` or `--provider colab` asks only one.
 
 ```bash
@@ -70,13 +70,13 @@ It shows progress and time left in the dashboard, and alerts when the job ends, 
 - After an alert the job is still running and nobody is watching. Handle it, then continue with `gpu watch $S --repeat` from the same folder.
 - If your background commands have a time limit, set `CHECK_IN_SEC` below it and use `--repeat` after each check-in.
 - Exit code 9 means that three ticks in a row failed. Look at stderr: either the machine is gone or the probe is wrong.
-- `local run` has no log or exit file of its own. Redirect them: `gpu local run --label x -- bash -c 'python -u train.py > run.log 2>&1; echo $? > run.exit'`, then watch `local`.
+- `local run` has no log or exit file of its own. Redirect them: `gpu local run --label x -- bash -c 'python -u train.py > run.log 2>&1; echo $? > run.exit'`, then watch its id, such as `local:12`. Plain `local` works only while a single run is live.
 
 ## Dashboard
 
 The user has a dashboard with every session's status, GPU load, cost, progress and alerts. They open it when they want to look: **never start `gpu webui` yourself**. Your part is to fill it. The watch already does that for everything above, so make no page just for a progress bar.
 
-Add a page when there is more to see: loss curves, eval scores, sample images, a table of results.
+Add a page when there is more to see: loss curves, eval scores, sample images, a table of results. A local run gets its page at the start, with `gpu local run --label x --ui page.html -- ...`, or later with `gpu ui set local:12 page.html`. Pages are never shared between runs, and the dashboard keeps an ended local run only if it has one.
 
 - **Metrics over time**: use [assets/charts.html](assets/charts.html) as it is. It draws one chart for each number in what the watch passes to `publish()`, with `step` as the x-axis, and shows stored images below: `gpu ui set $S <skill folder>/assets/charts.html`
 - **Sample images**: have the job overwrite one file, such as `/root/job/sample.png`, and set `SAMPLE` in the watch script to it. In a script of your own, `await media("/root/job/sample.png")` fetches the file and returns a URL to `publish()`. Audio and video work too, but need your own page.

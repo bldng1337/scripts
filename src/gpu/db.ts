@@ -83,6 +83,25 @@ export function markStopped(id: string, status = "stopped") {
     .run(status, Date.now(), id);
 }
 
+/** The HTML page the web UI shows for a session. */
+export function savePage(sessionId: string, html: string) {
+  db().query("INSERT OR REPLACE INTO artifacts VALUES (?, ?, ?)").run(sessionId, html, Date.now());
+}
+
+export interface Feedback {
+  id: number;
+  ts: number;
+  kind: string;
+  session_id: string | null;
+  cmd: string | null;
+  message: string;
+}
+
+/** Most recent first. */
+export function listFeedback(limit = 200): Feedback[] {
+  return db().query<Feedback, [number]>("SELECT * FROM feedback ORDER BY id DESC LIMIT ?").all(limit);
+}
+
 /** What a watch script keeps from one tick to the next, also across --repeat. */
 export function setMemory(sessionId: string, value: unknown) {
   db().query("INSERT OR REPLACE INTO watch_memory VALUES (?, ?)").run(sessionId, JSON.stringify(value ?? {}));
@@ -163,7 +182,7 @@ export function getProgress(sessionId: string) {
     // Overdue means the run has stalled or slowed down: better no ETA than a wrong one.
     if (left > 0) eta_sec = Math.round(left / 1000);
   }
-  return { done: p.done, total: p.total, status: p.status, eta_sec, changed_at: p.changed_at, updated_at: p.updated_at };
+  return { done: p.done, total: p.total, status: p.status, eta_sec, started_at: p.started_at, changed_at: p.changed_at, updated_at: p.updated_at };
 }
 
 export function setLoad(sessionId: string, gpus: GpuStat[]) {

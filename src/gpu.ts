@@ -8,10 +8,10 @@ import { join } from "path";
 import { parseArgs, type ParseArgsConfig } from "util";
 import { Runtime } from "psychoscript";
 
-import { db, type getLoad, type getProgress, STATE_DIR } from "./gpu/db";
+import { db, type getLoad, type getProgress, savePage, STATE_DIR } from "./gpu/db";
 import { asGpuError, EXIT, GpuError, usage } from "./gpu/errors";
 import { acquire, findOffers, OFFER_PROVIDERS, providers, quota, requireSession, sessions, stopSession, TIER_NAMES, type Tier } from "./gpu/lifecycle";
-import { localState, queuedRun } from "./gpu/local";
+import { localRuns, localState, localWatchTarget, queuedRun } from "./gpu/local";
 import { capture, gitRoot } from "./gpu/proc";
 import { download, sha256File } from "./gpu/transfer";
 import type { Offer, Session } from "./gpu/types";
@@ -92,6 +92,12 @@ async function text(file: string | undefined, stdin: boolean, what: string): Pro
   }
   if (!file || !existsSync(file)) throw new GpuError("NOT_FOUND", `No such file: ${file}`);
   return readFileSync(file, "utf8");
+}
+
+async function html(file: string | undefined, stdin: boolean): Promise<string> {
+  const page = await text(file, stdin, "HTML");
+  if (!page.trim()) throw usage("The HTML is empty.");
+  return page;
 }
 
 // ─── Commands ──────────────────────────────────────────────────────────────
@@ -259,7 +265,7 @@ the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.
       emit(v.json, r, () =>
         table([
           ["ID", "LABEL", "STATUS", "GPU", "$/H", "COST", "LOAD", "PROGRESS"],
-          ...r.sessions.map((s) => [s.id, s.label ?? "-", s.id === "local" ? localState() : s.status, String(s.meta.gpu ?? "-"), s.id === "local" ? "$0" : usd(s.meta.dph_total), s.id === "local" ? "$0" : usd(s.cost_usd), loadText(s.load), progressText(s.progress)]),
+          ...r.sessions.map((s) => [s.id, s.label ?? "-", s.id === "local" ? localState() : s.status, String(s.meta.gpu ?? "-"), s.provider === "local" ? "$0" : usd(s.meta.dph_total), usd(s.cost_usd), loadText(s.load), progressText(s.progress)]),
         ]),
       );
     },
@@ -296,12 +302,18 @@ the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.
   },
 
   "local run": {
-    usage: 'local run --label "<name>" -- <cmd...>',
+    usage: 'local run --label "<name>" [--ui <page.html>] -- <cmd...>',
     about: "Run a command on the local GPU once everyone ahead in the queue is done",
-    more: "stdio, Ctrl+C / SIGTERM and the exit code pass straight through. The command is run directly, not by a shell.",
-    options: { label: str },
+    more: `stdio, Ctrl+C / SIGTERM and the exit code pass straight through. The command is run directly, not by a shell.
+Each run is a session of its own. Its id, such as local:12, is printed on stderr at the start
+and listed by \`gpu sessions\`. Use it with \`gpu watch\` and \`gpu ui set\`. --ui stores a page for
+the run from the start, like \`gpu ui set\`. The web UI keeps ended runs that have a page.`,
+    options: { label: str, ui: str },
     args: [1, Infinity],
-    run: (argv, v) => queuedRun(v.label ?? argv.join(" ").slice(0, 80), argv),
+    async run(argv, v) {
+      const page = v.ui === undefined ? undefined : await html(v.ui, false);
+      return queuedRun(v.label ?? argv.join(" ").slice(0, 80), argv, page);
+    },
   },
 
   watch: {
@@ -336,6 +348,8 @@ ticks reported; its changed_at is when done last moved, which reveals a stall:
   if (ctx.now - ctx.session.progress?.changed_at > 10 * 60e3) alert("stalled")
 ctx.session.cost_usd is the rent so far (null if unknown), for budgets:
   if (ctx.session.cost_usd > 5) alert("over budget")
+For a local run pass its id, such as local:12. Plain \`local\` means the only live run, and
+with --repeat the last local watch.
 On Colab the watch also stays connected to the runtime. Without that, Colab deletes
 it after about 22 minutes, even while a detached job runs.
 Example:
@@ -345,7 +359,8 @@ Example:
     async run([id], v, signal) {
       if (v.script && v.code) throw usage("Use --script or --code, not both.");
       if (v.gpu && v["no-gpu"]) throw usage("Use --gpu or --no-gpu, not both.");
-      const s = await requireSession(id!);
+      const s = id === "local" ? localWatchTarget(!!v.repeat) : await requireSession(id!);
+      if (s.id !== id) log(`watching ${s.id} (${s.label})`);
       const alert = await watch(
         s,
         {
@@ -372,16 +387,20 @@ https://cdn.jsdelivr.net/npm/uplot@1.6.32/dist/uPlot.iife.min.js (and uPlot.min.
 The page runs in a sandboxed iframe and receives, on load and after each publish():
   addEventListener("message", (e) => { if (e.data.type === "snapshot") draw(e.data.latest, e.data.history) })
 latest and the history items (oldest first, up to 500) are { ts, payload }; latest is null at first.
-URLs from media() work as they are: <img src="/media/...">.`,
+URLs from media() work as they are: <img src="/media/...">.
+Local pages belong to one run: use its id, such as local:12, or \`gpu local run --ui\`.`,
     options: { stdin: flag },
     args: [1, 2],
     async run([id, file], v) {
       if (!!file === !!v.stdin) throw usage("Pass either <file.html> or --stdin.");
+      if (id === "local") {
+        const live = localRuns().map((r) => `${r.id} (${r.label})`).join(", ") || "none";
+        throw usage(`A local page belongs to one run. Pass it to \`gpu local run --ui <page.html>\`, or use the id of a run instead of "local". Live now: ${live}.`);
+      }
       const s = await requireSession(id!);
-      const html = await text(file, !!v.stdin, "HTML");
-      if (!html.trim()) throw usage("The HTML is empty.");
-      db().query("INSERT OR REPLACE INTO artifacts VALUES (?, ?, ?)").run(s.id, html, Date.now());
-      emit(v.json, { session: s.id, bytes: Buffer.byteLength(html) }, () => `saved for ${s.id}`);
+      const page = await html(file, !!v.stdin);
+      savePage(s.id, page);
+      emit(v.json, { session: s.id, bytes: Buffer.byteLength(page) }, () => `saved for ${s.id}`);
     },
   },
 
@@ -448,7 +467,7 @@ const HELP = `${c.bold("gpu")} — provision, use and monitor GPUs on Vast.ai, G
 
 ${Object.values(COMMANDS).map((cmd) => `  gpu ${cmd.usage}\n      ${c.dim(cmd.about)}`).join("\n")}
 
-${c.bold("Ids")}         offers: vast:<offer_id>, colab:<spec_id>   sessions: vast:<id>, colab:<id>, local
+${c.bold("Ids")}         offers: vast:<offer_id>, colab:<spec_id>   sessions: vast:<id>, colab:<id>, local, local:<run>
 ${c.bold("Output")}      data on stdout, progress on stderr. With --json, errors are {"error":{code,message,…}} on stderr.
 ${c.bold("Exit codes")}  ${Object.entries(EXIT).map(([name, code]) => `${code} ${name.toLowerCase()}`).join(", ")}, 130 interrupted
             exec and local run exit with the command's own code.

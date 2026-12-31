@@ -3,7 +3,7 @@
 import { colab, colabAcquire, colabLookup, colabRuntimes, colabSession, colabSpecs, colabTier, colabUnits, hardware, specId, USD_PER_UNIT } from "./colab";
 import { getLoad, getProgress, getSession, listSessions, markStopped, saveSession } from "./db";
 import { asGpuError, GpuError, message, usage } from "./errors";
-import { local, localGpus, localQueue } from "./local";
+import { isRunId, local, localGpus, localQueue, localRuns } from "./local";
 import type { AcquireOptions, Offer, Provider, ProviderName, Session } from "./types";
 import { vast, vastAcquire, vastCredit, vastInstances, vastLookup, vastOffers, vastSession } from "./vast";
 
@@ -17,7 +17,11 @@ export function parseId(id: string): { provider: "vast" | "colab"; ref: string }
 
 /** Finds a session, adopting runtimes that were created outside this CLI. */
 export async function requireSession(id: string): Promise<Session> {
-  if (id === "local") return getSession("local")!;
+  if (id === "local" || isRunId(id)) {
+    const s = getSession(id);
+    if (!s) throw new GpuError("NOT_FOUND", `No local run ${id}. See \`gpu sessions\`.`);
+    return s;
+  }
   const { provider, ref } = parseId(id);
   const known = getSession(id);
   if (known && known.status === "running") return known;
@@ -42,7 +46,7 @@ export function publicSession(s: Session) {
 
 /** Rent only: hourly price times lifetime. Null when either is not known. */
 export function costSoFar(s: Session, now = Date.now()): number | null {
-  if (s.id === "local") return 0;
+  if (s.provider === "local") return 0;
   // "gone" sessions ended at some point before `stopped_at`, when it was noticed.
   if (s.meta.dph_total == null || s.meta.start_unknown || s.status === "gone") return null;
   return s.meta.dph_total * Math.max(0, ((s.stopped_at ?? now) - s.created_at) / 3600_000);
@@ -262,7 +266,7 @@ export async function acquire(r: AcquireRequest) {
 const asCode = (c: string) => (c === "NOT_FOUND" ? "UNAVAILABLE" : c) as GpuError["code"];
 
 export async function stopSession(id: string) {
-  if (id === "local") return local.stop(getSession("local")!);
+  if (id === "local" || isRunId(id)) return local.stop(await requireSession(id));
   const { provider } = parseId(id);
   const s = getSession(id) ?? { id, provider, label: null, status: "unknown", conn: {}, meta: {}, created_at: Date.now(), stopped_at: null };
   await providers[provider].stop(s);
@@ -274,7 +278,7 @@ export async function stopSession(id: string) {
 /** Live sessions, reconciled with what the providers really run. */
 export async function sessions() {
   const errors: ProviderFailure[] = [];
-  const known = listSessions().filter((s) => !s.stopped_at && s.id !== "local");
+  const known = listSessions().filter((s) => !s.stopped_at && s.provider !== "local");
   const live: (ReturnType<typeof publicSession> & { tracked: boolean; verified: boolean })[] = [];
 
   await Promise.all(
@@ -304,7 +308,8 @@ export async function sessions() {
     }),
   );
   const localSession = { ...publicSession(getSession("local")!), queue: localQueue(), tracked: true, verified: true };
-  return { sessions: [localSession, ...live], errors };
+  const runs = localRuns().map((s) => ({ ...publicSession(s), tracked: true, verified: true }));
+  return { sessions: [localSession, ...runs, ...live], errors };
 }
 
 // ─── Quota ─────────────────────────────────────────────────────────────────

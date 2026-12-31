@@ -5,18 +5,38 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GPU sessions</title>
 <style>
-  :root { color-scheme: light dark; --bg: light-dark(#f7f7f5, #161718); --panel: light-dark(#fff, #1e2022); --line: light-dark(#dcdcd7, #34373a); --text: light-dark(#1d1f20, #e8e8e4); --dim: light-dark(#63686b, #9aa0a3); --live: light-dark(#17803d, #55c57a); --warn: light-dark(#a04a00, #f0a050); }
+  :root { color-scheme: light dark; --bg: light-dark(#f7f7f5, #161718); --panel: light-dark(#fff, #1e2022); --line: light-dark(#dcdcd7, #34373a); --text: light-dark(#1d1f20, #e8e8e4); --dim: light-dark(#63686b, #9aa0a3); --live: light-dark(#17803d, #55c57a); --warn: light-dark(#a04a00, #f0a050); --bad: light-dark(#b3261e, #f2776e); }
   * { box-sizing: border-box; }
-  body { margin: 0; height: 100dvh; display: grid; grid-template-columns: 300px 1fr; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  body { margin: 0; height: 100dvh; display: grid; grid-template: auto minmax(0, 1fr) / 300px minmax(0, 1fr); background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  #top { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 20px; padding: 8px 12px 8px 20px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 14px; margin: 0; }
+  #local { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; }
+  #local::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+  #local.busy::before { background: var(--live); }
+  button { font: inherit; color: inherit; background: none; border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
+  button:hover, button[aria-current=true] { background: var(--panel); }
+  button[aria-current=true] { border-color: var(--line); }
+  #open-feedback { padding: 4px 10px; border-color: var(--line); }
   nav { border-right: 1px solid var(--line); overflow-y: auto; padding: 12px; }
-  h1 { font-size: 14px; margin: 4px 8px 12px; }
-  nav button { display: block; width: 100%; text-align: left; font: inherit; color: inherit; background: none; border: 1px solid transparent; border-radius: 6px; padding: 8px; cursor: pointer; }
-  nav button:hover { background: var(--panel); }
-  nav button[aria-current=true] { background: var(--panel); border-color: var(--line); }
-  nav button.ended { opacity: .6; }
+  nav button { display: block; width: 100%; text-align: left; padding: 8px; }
   .label { font-weight: 600; overflow-wrap: anywhere; }
   .sub { color: var(--dim); font-size: 12px; overflow-wrap: anywhere; }
   .live { color: var(--live); }
+  .empty { padding: 8px; }
+  #past { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 8px; }
+  summary { padding: 6px 8px; border-radius: 6px; cursor: pointer; font-weight: 600; }
+  summary:hover { background: var(--panel); }
+  summary span { color: var(--dim); font-weight: 400; }
+  #legend { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 4px 8px; }
+  #legend span { padding-left: 6px; }
+  h2 { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; margin: 14px 8px 4px; }
+  h2 span { color: var(--dim); font-weight: 400; }
+  #days button { padding: 5px 8px; margin-bottom: 4px; border-radius: 0 6px 6px 0; }
+  /* How a past session ended. */
+  .stopped, .gone, .failed { --edge: var(--live); }
+  .gone { --edge: var(--warn); }
+  .failed { --edge: var(--bad); }
+  #days button, #legend span, #head[class] { border-left: 3px solid var(--edge, transparent); }
   progress { display: block; width: 100%; height: 6px; margin: 6px 0 4px; appearance: none; border: 0; border-radius: 3px; overflow: hidden; background: var(--line); }
   progress::-webkit-progress-bar { background: var(--line); }
   progress::-webkit-progress-value { background: var(--live); }
@@ -29,30 +49,61 @@
   .gpu span { min-width: 7em; }
   #load { margin-top: 6px; max-height: 8em; overflow-y: auto; }
   main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-  header { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+  #head { padding: 12px 16px; border-bottom: 1px solid var(--line); }
   #alerts { margin: 6px 0 0; padding: 0; list-style: none; color: var(--warn); font-size: 13px; max-height: 7em; overflow-y: auto; }
   iframe { flex: 1; width: 100%; border: 0; background: #fff; }
   #raw { flex: 1; margin: 0; padding: 16px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.5 ui-monospace, monospace; }
+  #feedback { flex: 1; overflow-y: auto; padding: 4px 16px 16px; }
+  article { max-width: 80ch; padding: 12px 0; border-bottom: 1px solid var(--line); }
+  article p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  article code { display: block; margin-top: 6px; padding: 6px 8px; border-radius: 4px; background: var(--panel); font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .kind { font-weight: 600; color: var(--text); }
+  .kind.bug { color: var(--bad); }
+  .kind.missing { color: var(--warn); }
   [hidden] { display: none !important; }
-  @media (max-width: 700px) { body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } nav { max-height: 35dvh; border-right: 0; border-bottom: 1px solid var(--line); } }
+  @media (max-width: 700px) { body { grid-template: auto auto minmax(0, 1fr) / minmax(0, 1fr); } nav { max-height: 35dvh; border-right: 0; border-bottom: 1px solid var(--line); } }
 </style>
 </head>
 <body>
-<nav><h1>GPU sessions</h1><div id="list"></div></nav>
+<div id="top"><h1>GPU sessions</h1><div id="local" class="sub"></div><button id="open-feedback">Feedback</button></div>
+<nav>
+  <div id="active"></div>
+  <details id="past" hidden><summary>Past sessions <span id="past-count"></span></summary><div id="legend" class="sub"></div><div id="days"></div></details>
+</nav>
 <main>
-  <header><div class="label" id="title"></div><div class="sub" id="detail"></div><div id="load"></div><div id="progress"></div><ul id="alerts"></ul></header>
-  <iframe id="frame" sandbox="allow-scripts" title="Session artifact" hidden></iframe>
+  <header id="head"><div class="label" id="title"></div><div class="sub" id="detail"></div><div id="load"></div><div id="progress"></div><ul id="alerts"></ul></header>
+  <iframe id="frame" sandbox="allow-scripts" title="Session page" hidden></iframe>
   <pre id="raw" hidden></pre>
+  <div id="feedback" hidden></div>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
 const frame = $("frame");
-let sessions = [], current = null, shownArtifact = null, source = null, last = null;
+/** The one view that is not a session. */
+const FEEDBACK = "feedback";
+let data = null, current = null, shownPage = null, source = null, last = null;
 
-const el = (cls, text) => Object.assign(document.createElement("div"), { className: cls, textContent: text });
+const make = (tag, className, textContent, more) => Object.assign(document.createElement(tag), { className, textContent, ...more });
+const el = (className, text) => make("div", className, text);
+const join = (parts) => parts.filter(Boolean).join(" · ");
 const time = (ts) => new Date(ts).toLocaleString();
-
 const span = (sec) => (sec < 90 ? `${Math.round(sec)}s` : sec < 5400 ? `${Math.round(sec / 60)}m` : `${(sec / 3600).toFixed(1)}h`);
+const ago = (ts) => `${span(Math.max(0, Date.now() - ts) / 1000)} ago`;
+const usd = (v) => `$${v.toFixed(v < 0.1 ? 3 : 2)}`;
+
+const PROVIDERS = { vast: "Vast", colab: "Colab" };
+const gpuName = (s, gpu) => (s.provider === "local" ? "Local GPU" : `${PROVIDERS[s.provider]} ${gpu ?? "GPU"}`);
+
+/** Redraws a list only when it would change, so that it keeps focus and text selection. */
+const drawn = new Map();
+function redraw(id, key, build) {
+  const text = JSON.stringify(key);
+  if (drawn.get(id) === text) return;
+  drawn.set(id, text);
+  $(id).replaceChildren(...build());
+}
+
+// ─── Active sessions ───
 
 /** The bar and status line that watch scripts set with progress() and status(). */
 function progressView(s, full) {
@@ -61,41 +112,135 @@ function progressView(s, full) {
   const out = [];
   const known = p.total !== null;
   if (known) {
-    const bar = Object.assign(document.createElement("progress"), { max: p.total, value: p.done });
+    const bar = make("progress", "", "", { max: p.total, value: p.done });
     bar.setAttribute("aria-label", `Progress of ${s.label || s.id}`);
     out.push(bar);
   }
-  out.push(el("sub", [
+  out.push(el("sub", join([
     known && `${Math.floor((p.done / p.total) * 100)}%`,
     full && known && `${p.done.toLocaleString()} / ${p.total.toLocaleString()}`,
     p.status,
-    !s.stopped_at && p.eta_sec !== null && `${span(p.eta_sec)} left`,
-    full && `updated ${span(Math.max(0, Date.now() - p.updated_at) / 1000)} ago`,
-  ].filter(Boolean).join(" · ")));
+    p.eta_sec !== null && `${span(p.eta_sec)} left`,
+    full && `updated ${ago(p.updated_at)}`,
+  ])));
   return out;
 }
 
 const FRESH_MS = 10 * 60e3;
-const usd = (v) => `$${v.toFixed(v < 0.1 ? 3 : 2)}`;
-const cost = (s) => s.id !== "local" && s.cost_usd !== null && `~${usd(s.cost_usd)}`;
-const load = (s) => (s.stopped_at || !s.load || Date.now() - s.load.ts > FRESH_MS ? [] : s.load.gpus);
+const costSoFar = (s) => s.provider !== "local" && s.cost_usd !== null && `~${usd(s.cost_usd)}`;
+const fresh = (load) => (!load || Date.now() - load.ts > FRESH_MS ? [] : load.gpus);
+const gb = (mb) => (mb / 1024).toFixed(1);
+/** Plain `local` was created when gpu-cli was first used, which says nothing about its job. */
+const startOf = (s) => s.id !== "local" && s.created_at;
+
+function busyText(load) {
+  const gpus = fresh(load).filter((g) => g.util_pct !== null);
+  return gpus.length > 0 && `GPU ${Math.round(gpus.reduce((sum, g) => sum + g.util_pct, 0) / gpus.length)}%`;
+}
 
 /** One line per GPU: load, memory, temperature and power. */
 function gpuView(s) {
-  const gb = (mb) => (mb / 1024).toFixed(1);
-  return load(s).map((g) => {
+  return fresh(s.load).map((g) => {
     const row = el("sub gpu", "");
     const part = (text, value, max, name) => {
       if (value === null || max === null) return;
-      if (max) row.append(Object.assign(document.createElement("progress"), { max, value, ariaLabel: `${name} of GPU ${g.index}` }));
-      row.append(Object.assign(document.createElement("span"), { textContent: text }));
+      if (max) row.append(make("progress", "", "", { max, value, ariaLabel: `${name} of GPU ${g.index}` }));
+      row.append(make("span", "", text));
     };
     part(`${g.util_pct}% busy`, g.util_pct, 100, "Load");
     part(`${gb(g.vram_used_mb)} / ${gb(g.vram_total_mb)} GB`, g.vram_used_mb, g.vram_total_mb, "Memory");
-    row.append([g.temp_c !== null && `${g.temp_c} °C`, g.power_w !== null && `${Math.round(g.power_w)} W`, g.name, `${span(Math.max(0, Date.now() - s.load.ts) / 1000)} ago`].filter(Boolean).join(" · "));
+    row.append(join([g.temp_c !== null && `${g.temp_c} °C`, g.power_w !== null && `${Math.round(g.power_w)} W`, g.name, ago(s.load.ts)]));
     return row;
   });
 }
+
+function activeButton(s) {
+  const b = make("button", "", "", { onclick: () => select(s.id) });
+  b.setAttribute("aria-current", s.id === current);
+  const running = s.status === "running";
+  const line = el("sub", `${gpuName(s, s.meta.gpu)} · `);
+  line.append(make("span", running ? "live" : "", s.status));
+  for (const t of [running && startOf(s) && span((Date.now() - startOf(s)) / 1000), busyText(s.load), costSoFar(s)]) if (t) line.append(` · ${t}`);
+  b.append(el("label", s.label || s.id), line, ...progressView(s, false));
+  return b;
+}
+
+// ─── Past sessions ───
+
+/** Also the class names that color the edge. Requests that got no machine have none. */
+const OUTCOMES = { stopped: "stopped", gone: "gone without a stop", failed: "failed" };
+const bound = (s) => (s.at_most ? "≤ " : "");
+const ranFor = (s) => s.runtime_sec !== null && `${bound(s)}${span(s.runtime_sec)}`;
+const totalCost = (s) => s.provider !== "local" && s.cost_usd !== null && `${bound(s) || "~"}${usd(s.cost_usd)}`;
+
+function dayName(ts) {
+  const today = new Date().setHours(0, 0, 0, 0);
+  const yesterday = new Date(today).setDate(new Date(today).getDate() - 1);
+  if (ts >= today) return "Today";
+  if (ts >= yesterday) return "Yesterday";
+  const d = new Date(ts);
+  const year = d.getFullYear() === new Date().getFullYear() ? undefined : "numeric";
+  return d.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short", year });
+}
+
+function pastButton(s) {
+  const b = make("button", s.outcome, "", { onclick: () => select(s.id), title: `${OUTCOMES[s.outcome]}, started ${time(s.created_at)}` });
+  b.setAttribute("aria-current", s.id === current);
+  b.append(el("label", s.label || s.id), el("sub", join([gpuName(s, s.gpu), ranFor(s), totalCost(s)])));
+  return b;
+}
+
+/** One day: its totals, its sessions, and how many requests got no machine. */
+function dayView(name, all) {
+  const real = all.filter((s) => s.outcome in OUTCOMES);
+  const missed = all.length - real.length;
+  const sum = (key) => real.reduce((total, s) => total + (s[key] ?? 0), 0);
+  const day = { provider: "", at_most: real.some((s) => s.at_most), runtime_sec: sum("runtime_sec"), cost_usd: sum("cost_usd") || null };
+  const head = make("h2", "", name);
+  if (real.length) head.append(make("span", "", join([ranFor(day), totalCost(day)])));
+  return [head, ...real.map(pastButton), ...(missed ? [el("sub empty", `${missed} ${missed === 1 ? "request" : "requests"} got no GPU`)] : [])];
+}
+
+function renderPast() {
+  const real = data.past.filter((s) => s.outcome in OUTCOMES);
+  $("past").hidden = !data.past.length;
+  $("past-count").textContent = real.length;
+  const present = Object.keys(OUTCOMES).filter((o) => real.some((s) => s.outcome === o));
+  redraw("legend", present, () => present.map((o) => make("span", o, OUTCOMES[o])));
+  // The date is part of the key because "Today" moves on at midnight.
+  redraw("days", [data.past, current, new Date().toDateString()], () => {
+    const days = Map.groupBy(data.past.toSorted((a, b) => b.created_at - a.created_at), (s) => dayName(s.created_at));
+    return [...days].flatMap(([name, all]) => dayView(name, all));
+  });
+}
+
+// ─── Top bar and feedback ───
+
+function renderTop() {
+  const { running, waiting, load } = data.local;
+  const [g] = fresh(load);
+  $("local").className = running ? "sub busy" : "sub";
+  $("local").textContent = join([
+    running ? `Local GPU busy: ${running}` : "Local GPU idle",
+    waiting > 0 && `${waiting} waiting`,
+    g && g.util_pct !== null && `${g.util_pct}% load`,
+    g && g.vram_used_mb !== null && g.vram_total_mb !== null && `${gb(g.vram_used_mb)} / ${gb(g.vram_total_mb)} GB`,
+  ]);
+  $("open-feedback").textContent = `Feedback (${data.feedback.length})`;
+  $("open-feedback").setAttribute("aria-current", current === FEEDBACK);
+}
+$("open-feedback").onclick = () => select(FEEDBACK);
+
+function feedbackItem(f) {
+  const item = document.createElement("article");
+  const line = el("sub", "");
+  line.append(make("span", `kind ${f.kind}`, f.kind), ` · ${join([time(f.ts), f.session_id])}`);
+  item.append(line, make("p", "", f.message));
+  if (f.cmd) item.append(make("code", "", f.cmd));
+  return item;
+}
+
+// ─── The selected view ───
 
 // The frame has an opaque origin, so "*" is the only target that can reach it.
 const send = () => { if (last) frame.contentWindow.postMessage(last, "*"); };
@@ -103,64 +248,82 @@ frame.addEventListener("load", send);
 
 function select(id) {
   current = id;
-  shownArtifact = null;
+  shownPage = null;
   last = null;
-  location.hash = encodeURIComponent(id);
   source?.close();
-  source = new EventSource(`/api/sessions/${encodeURIComponent(id)}/stream`);
-  source.onmessage = (e) => { last = JSON.parse(e.data); send(); renderRaw(); };
+  source = null;
+  if (id) location.hash = encodeURIComponent(id);
+  if (id && id !== FEEDBACK) {
+    source = new EventSource(`/api/sessions/${encodeURIComponent(id)}/stream`);
+    source.onmessage = (e) => { last = JSON.parse(e.data); send(); renderRaw(); };
+  }
   render();
 }
 
 function renderRaw() {
   $("raw").textContent = last?.latest
     ? `Latest snapshot, ${time(last.latest.ts)}\n\n${JSON.stringify(last.latest.payload, null, 2)}`
-    : "No snapshots yet.\n\nScripts in `gpu watch` report with progress(), status() and publish(). For charts, `gpu ui set <session> page.html` adds a page here.";
+    : data.past.some((s) => s.id === current)
+      ? "This session stored no page and no snapshots."
+      : "No snapshots yet.\n\nScripts in `gpu watch` report with progress(), status() and publish(). For charts, `gpu ui set <session> page.html` adds a page here.";
 }
 
-function sidebarStatus(s) {
-  const line = el("sub", "");
-  line.append(Object.assign(document.createElement("span"), { className: s.status === "running" || s.status.startsWith("busy:") ? "live" : "", textContent: s.status }));
-  const gpus = load(s).filter((g) => g.util_pct !== null);
-  const busy = gpus.length && `GPU ${Math.round(gpus.reduce((sum, g) => sum + g.util_pct, 0) / gpus.length)}%`;
-  line.append([busy, cost(s)].filter(Boolean).map((t) => ` · ${t}`).join(""));
-  return line;
-}
+const activeDetail = (s) =>
+  join([gpuName(s, s.meta.gpu), s.meta.dph_total && `$${s.meta.dph_total.toFixed(3)}/h`, costSoFar(s) && `${costSoFar(s)} so far`, s.status, startOf(s) && `since ${time(startOf(s))}`, s.id]);
+const pastDetail = (s) =>
+  join([gpuName(s, s.gpu), ranFor(s) && `ran ${ranFor(s)}`, totalCost(s) && `${totalCost(s)} in total`, `${OUTCOMES[s.outcome] ?? "got no GPU"}, ${time(s.stopped_at)}`]);
 
 function render() {
-  $("list").replaceChildren(...sessions.map((s) => {
-    const b = document.createElement("button");
-    b.className = s.stopped_at ? "ended" : "";
-    b.setAttribute("aria-current", s.id === current);
-    b.append(el("label", s.label || s.id), el("sub", [s.id, s.meta.gpu].filter(Boolean).join(" · ")), sidebarStatus(s), ...progressView(s, false));
-    b.onclick = () => select(s.id);
-    return b;
-  }));
-  const s = sessions.find((x) => x.id === current);
-  if (!s) return;
+  if (!data) return;
+  renderTop();
+  $("active").replaceChildren(...(data.active.length ? data.active.map(activeButton) : [el("sub empty", "No active sessions")]));
+  renderPast();
+
+  const active = data.active.find((s) => s.id === current);
+  const past = data.past.find((s) => s.id === current);
+  const s = active ?? past;
+  $("feedback").hidden = current !== FEEDBACK;
+  frame.hidden = !s?.page_at;
+  $("raw").hidden = !s || !!s.page_at;
+  $("head").className = past?.outcome ?? "";
+  $("load").replaceChildren(...(active ? gpuView(active) : []));
+  $("progress").replaceChildren(...(active ? progressView(active, true) : []));
+  $("alerts").replaceChildren(...(s?.alerts ?? []).map((a) => make("li", "", `${time(a.ts)}: ${a.message}`)));
+
+  if (current === FEEDBACK) {
+    $("title").textContent = "Feedback from agents";
+    $("detail").textContent = data.feedback.length ? "Recorded with `gpu feedback`, newest first" : "Nothing yet. Agents record problems with `gpu feedback`.";
+    redraw("feedback", data.feedback, () => data.feedback.map(feedbackItem));
+    return;
+  }
+  if (!s) {
+    $("title").textContent = "No active sessions";
+    $("detail").textContent = data.past.length ? "Earlier ones are under Past sessions." : "";
+    return;
+  }
   $("title").textContent = s.label || s.id;
-  const burn = s.meta.dph_total ? `$${s.meta.dph_total.toFixed(3)}/h` : null;
-  $("detail").textContent = [s.id, s.meta.gpu, burn, cost(s) && `${cost(s)} ${s.stopped_at ? "in total" : "so far"}`, s.status, s.id !== "local" && `since ${time(s.created_at)}`].filter(Boolean).join(" · ");
-  $("load").replaceChildren(...gpuView(s));
-  $("progress").replaceChildren(...progressView(s, true));
-  $("alerts").replaceChildren(...s.alerts.map((a) => Object.assign(document.createElement("li"), { textContent: `${time(a.ts)}: ${a.message}` })));
-  frame.hidden = !s.artifact_at;
-  $("raw").hidden = !!s.artifact_at;
-  if (s.artifact_at && `${s.id}@${s.artifact_at}` !== shownArtifact) {
-    shownArtifact = `${s.id}@${s.artifact_at}`;
-    frame.src = `/api/sessions/${encodeURIComponent(s.id)}/artifact?v=${s.artifact_at}`;
+  $("detail").textContent = active ? activeDetail(s) : pastDetail(s);
+  if (s.page_at && `${s.id}@${s.page_at}` !== shownPage) {
+    shownPage = `${s.id}@${s.page_at}`;
+    frame.src = `/api/sessions/${encodeURIComponent(s.id)}/artifact?v=${s.page_at}`;
   }
   renderRaw();
 }
 
+const exists = (id) => id === FEEDBACK || [...data.active, ...data.past].some((s) => s.id === id);
+
 async function refresh() {
   try {
-    sessions = await (await fetch("/api/sessions")).json();
-    if (!current) {
-      const wanted = decodeURIComponent(location.hash.slice(1));
-      select(sessions.some((s) => s.id === wanted) ? wanted : sessions[0].id);
-    } else render();
-  } catch {}
+    data = await (await fetch("/api/overview")).json();
+  } catch {
+    return; // the server is gone or restarting, so keep what is there
+  }
+  if (current && exists(current)) return render();
+  // A session can also vanish: local runs without a page are not kept.
+  const wanted = decodeURIComponent(location.hash.slice(1));
+  const next = exists(wanted) ? wanted : (data.active[0]?.id ?? null);
+  if (next !== current) select(next);
+  else render();
 }
 refresh();
 setInterval(refresh, 3000);

@@ -31,7 +31,7 @@ type Copy = { remote: string; path: string; bytes: number } | { remote: string; 
 
 /** Changes whenever the file does, without reading all of it. Null when there is no such file. */
 async function versionOf(s: Session, remote: string, signal: AbortSignal): Promise<string | null> {
-  if (s.id === "local") {
+  if (s.provider === "local") {
     const st = statSync(remote, { throwIfNoEntry: false });
     return st ? `${st.size} ${Math.floor(st.mtimeMs)}` : null;
   }

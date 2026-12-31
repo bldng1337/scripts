@@ -275,6 +275,97 @@ test("local run is first come, first served and evicts crashed holders", async (
   d.close();
 }, 20_000);
 
+/** Runs `f` with a function that asks a real `gpu webui` for its overview. */
+async function withWebui(f: (overview: () => Promise<any>) => Promise<void>) {
+  const p = Bun.spawn([process.execPath, join(import.meta.dir, "..", "gpu.ts"), "webui", "--port", "0", "--json"], { env, stdin: "ignore", stdout: "pipe", stderr: "inherit" });
+  try {
+    let out = "";
+    for await (const chunk of p.stdout) {
+      out += Buffer.from(chunk).toString();
+      if (out.includes("}")) break;
+    }
+    const { url } = JSON.parse(out);
+    await f(async () => (await fetch(`${url}api/overview`)).json());
+  } finally {
+    p.kill();
+    await p.exited;
+  }
+}
+
+test("each local run is a session with its own page, and only those with a page are kept", async () => {
+  const { Database } = await import("bun:sqlite");
+  const page = join(home, "page.html");
+  writeFileSync(page, "<p>one</p>");
+  const go = join(home, "go");
+  const waitFor = async <T>(f: () => Promise<T | undefined | false>): Promise<T> => {
+    for (let i = 0; i < 100; i++) {
+      const v = await f();
+      if (v) return v;
+      await Bun.sleep(100);
+    }
+    throw new Error("timed out");
+  };
+  const wait = `while (!require("fs").existsSync(${JSON.stringify(go)})) await Bun.sleep(50); process.exit(3)`;
+
+  await withWebui(async (overview) => {
+    const find = (list: any[], label: string) => list.find((s) => s.label === label);
+    const first = gpu("local", "run", "--label", "with-page", "--ui", page, "--", process.execPath, "-e", wait);
+    const one = await waitFor(async () => find((await overview()).active, "with-page")?.status === "running" && find((await overview()).active, "with-page"));
+    expect(one.id).toMatch(/^local:\d+$/);
+    expect(one.page_at).toBeGreaterThan(0);
+
+    // Plain `local` is the only live run for a watch, but never a place for a page.
+    const watched = await gpu("watch", "local", "--interval", "1s", "--code", `progress(1, 2); alert("seen")`);
+    expect(watched.json()).toMatchObject({ session: one.id, message: "seen" });
+    const refused = await gpu("ui", "set", "local", page);
+    expect([refused.code, refused.err.includes(one.id)]).toEqual([2, true]);
+
+    const second = gpu("local", "run", "--label", "no-page", "--", process.execPath, "-e", "");
+    const two = await waitFor(async () => find((await overview()).active, "no-page"));
+    expect(two).toMatchObject({ status: "queued", page_at: null, progress: null });
+    expect((await overview()).local).toMatchObject({ running: "with-page", waiting: 1 });
+    const unclear = await gpu("watch", "local", "--code", `alert("x")`);
+    expect([unclear.code, unclear.err.includes(two.id)]).toEqual([2, true]);
+    expect((await gpu("stop", one.id)).code).toBe(2);
+
+    writeFileSync(go, "");
+    expect((await first).code).toBe(3);
+    expect((await second).code).toBe(0);
+    const after = await overview();
+    expect(after.local).toMatchObject({ running: null, waiting: 0 });
+    expect(after.active.filter((s: any) => s.id.startsWith("local:"))).toEqual([]);
+    expect(find(after.past, "with-page")).toMatchObject({ outcome: "failed", cost_usd: 0, at_most: false, alerts: [{ message: "seen" }] });
+    expect(find(after.past, "no-page")).toBeUndefined();
+    // The last local watch stays the one that --repeat means, also when its run is over.
+    expect((await gpu("watch", "local", "--repeat")).json().session).toBe(one.id);
+
+    // Its wrapper was killed, or it was started by a gpu-cli that kept no sessions.
+    const d = new Database(join(home, "state.db"));
+    d.run("INSERT INTO sessions VALUES ('local:9001', 'local', 'killed', 'running', '{}', '{}', ?, NULL)", [Date.now() - 1000]);
+    d.run("INSERT INTO artifacts VALUES ('local:9001', 'x', 1)");
+    d.run("INSERT INTO local_queue (id, pid, label, created_at) VALUES (9002, ?, 'older-cli', 1)", [process.pid]);
+    const mixed = await overview();
+    expect(find(mixed.past, "killed")).toMatchObject({ outcome: "gone", at_most: true });
+    expect(mixed.active.map((s: any) => [s.id, s.label])).toEqual([["local", "older-cli"]]);
+    d.run("DELETE FROM local_queue WHERE id = 9002");
+    d.close();
+  });
+}, 40_000);
+
+test("the web UI shows feedback, and what past sessions ran and cost", async () => {
+  const { ended } = await import("./webui");
+  const s: any = { id: "vast:1", provider: "vast", status: "stopped", meta: { dph_total: 0.5 }, created_at: 0, stopped_at: 2 * 3600_000 };
+  expect(ended(s)).toEqual({ outcome: "stopped", runtime_sec: 7200, cost_usd: 1, at_most: false });
+  expect(ended({ ...s, status: "gone" })).toEqual({ outcome: "gone", runtime_sec: 7200, cost_usd: 1, at_most: true });
+  expect(ended({ ...s, status: "failed" }).outcome).toBe("never_started");
+  expect(ended({ ...s, meta: { dph_total: 0.5, start_unknown: true } })).toMatchObject({ runtime_sec: null, cost_usd: null });
+
+  await gpu("feedback", "--kind", "missing", "--session", "vast:1", "--cmd", "gpu x", "--msg", "<b>please</b>");
+  await withWebui(async (overview) => {
+    expect((await overview()).feedback[0]).toMatchObject({ kind: "missing", session_id: "vast:1", cmd: "gpu x", message: "<b>please</b>" });
+  });
+}, 20_000);
+
 test("watch returns the first alert and --repeat resumes with history", async () => {
   const code = `publish({ n: state.n }); alert(ctx.lastAlerts.length ? "again" : "first", { n: state.n }); publish("late")`;
   const first = await gpu("watch", "local", "--interval", "1s", "--probe", `echo '{"n":3}'`, "--code", code);

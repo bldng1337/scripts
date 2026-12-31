@@ -3,9 +3,10 @@
 
 import { join } from "path";
 
-import { db, getSession, lastAlerts, listSessions } from "./db";
-import { publicSession } from "./lifecycle";
-import { localState } from "./local";
+import { db, getLoad, getProgress, getSession, lastAlerts, listFeedback, listSessions } from "./db";
+import { costSoFar, publicSession } from "./lifecycle";
+import { localQueue, localRuns } from "./local";
+import type { Session } from "./types";
 import { MEDIA_DIR, MEDIA_TYPES } from "./watch-files";
 import page from "./webui.html" with { type: "text" };
 
@@ -19,9 +20,10 @@ interface Row {
 }
 
 function snapshots(sessionId: string) {
+  const since = sessionId === "local" ? (unnamedLocalWork()?.since ?? 0) : 0;
   const rows = db()
-    .query<Row, [string, number]>("SELECT id, ts, payload_json FROM snapshots WHERE session_id = ? ORDER BY id DESC LIMIT ?")
-    .all(sessionId, HISTORY)
+    .query<Row, [string, number, number]>("SELECT id, ts, payload_json FROM snapshots WHERE session_id = ? AND ts >= ? ORDER BY id DESC LIMIT ?")
+    .all(sessionId, since, HISTORY)
     .reverse();
   const history = rows.map((r) => ({ ts: r.ts, payload: JSON.parse(r.payload_json) }));
   return { lastId: rows.at(-1)?.id ?? 0, event: { type: "snapshot", latest: history.at(-1) ?? null, history } };
@@ -53,13 +55,68 @@ function stream(sessionId: string): Response {
   return new Response(body as any, { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
 }
 
+/** What is left to say about a session that is over. */
+export function ended(s: Session) {
+  const outcome =
+    s.status === "gone" ? "gone"
+    : s.status !== "failed" ? "stopped"
+    : s.provider === "local" ? "failed"
+    : "never_started"; // the provider did not deliver, so there was no session
+  return {
+    outcome,
+    runtime_sec: s.meta.start_unknown ? null : Math.max(0, (s.stopped_at! - s.created_at) / 1000),
+    cost_usd: costSoFar({ ...s, status: "stopped" }),
+    /** It ended some time before that was noticed, so both numbers are upper bounds. */
+    at_most: s.status === "gone",
+  };
+}
+
+/** A watch on plain `local` that reported this long ago is taken to be over. */
+const WATCH_FRESH_MS = 10 * 60_000;
+
+/**
+ * Plain `local` is the machine, not a session. It only stands in for one while there is
+ * work without a `local:<id>`: a run started by an older gpu-cli, or a watch on a job
+ * that was not started with `local run`. All such work shares one id, so `since` tells
+ * what belongs to the present one.
+ */
+function unnamedLocalWork() {
+  const head = localQueue()[0];
+  if (head && !getSession(`local:${head.id}`)) return { label: head.label, page: true, since: head.created_at };
+  const p = getProgress("local");
+  const watched = !!p && Date.now() - p.updated_at < WATCH_FRESH_MS && !((lastAlerts("local", 1)[0]?.ts ?? 0) >= p.updated_at);
+  // Its page can only be a leftover from an older gpu-cli.
+  return watched ? { label: "local job", page: false, since: p.started_at } : null;
+}
+
 function overview() {
-  const updated = new Map(
+  const pages = new Map(
     db().query<{ session_id: string; updated_at: number }, []>("SELECT session_id, updated_at FROM artifacts").all().map((a) => [a.session_id, a.updated_at]),
   );
-  return listSessions()
-    .map((s) => ({ ...publicSession(s), ...(s.id === "local" && { status: localState() }), artifact_at: updated.get(s.id) ?? null, alerts: lastAlerts(s.id, 5) }))
-    .sort((a, b) => Number(!!a.stopped_at) - Number(!!b.stopped_at) || b.created_at - a.created_at);
+  localRuns(); // marks crashed ones, so that they do not show up as active below
+  const queue = localQueue();
+  const more = (s: Session) => ({ page_at: pages.get(s.id) ?? null, alerts: lastAlerts(s.id, 5) });
+
+  const all = listSessions().filter((s) => s.id !== "local");
+  const active = all.filter((s) => !s.stopped_at).map((s) => ({ ...publicSession(s), ...more(s) }));
+  const unnamed = unnamedLocalWork();
+  if (unnamed) {
+    const s = getSession("local")!;
+    const { page_at, alerts } = more(s);
+    const shown = publicSession(s);
+    const progress = shown.progress && shown.progress.updated_at >= unnamed.since ? shown.progress : null;
+    active.unshift({ ...shown, progress, label: unnamed.label, page_at: unnamed.page ? page_at : null, alerts: alerts.filter((a) => a.ts >= unnamed.since) });
+  }
+  const past = all
+    // Local runs are many and mostly small. The ones worth keeping have a page.
+    .filter((s) => s.stopped_at && (s.provider !== "local" || pages.has(s.id)))
+    .map((s) => ({ id: s.id, provider: s.provider, label: s.label, gpu: s.meta.gpu ?? null, created_at: s.created_at, stopped_at: s.stopped_at, ...ended(s), ...more(s) }));
+  return {
+    local: { running: queue[0]?.label ?? null, waiting: Math.max(0, queue.length - 1), load: getLoad("local") },
+    active,
+    past,
+    feedback: listFeedback(),
+  };
 }
 
 function artifact(sessionId: string): Response {
@@ -96,7 +153,7 @@ export function serve(port: number) {
       // A foreign name here means DNS rebinding: some website is reaching in.
       if (url.hostname !== "127.0.0.1" && url.hostname !== "localhost") return new Response("Forbidden", { status: 403 });
       if (url.pathname === "/") return new Response(page as unknown as string, { headers: { "content-type": "text/html; charset=utf-8" } });
-      if (url.pathname === "/api/sessions") return Response.json(overview());
+      if (url.pathname === "/api/overview") return Response.json(overview());
       const stored = /^\/media\/([0-9a-f]{64}\.[a-z0-9]+)$/.exec(url.pathname);
       if (stored) return media(stored[1]!);
       const m = /^\/api\/sessions\/([^/]+)\/(stream|artifact)$/.exec(url.pathname);

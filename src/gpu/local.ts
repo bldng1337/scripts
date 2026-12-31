@@ -1,10 +1,11 @@
-// The built-in `local` session: plain processes, plain files, and a FIFO queue
-// that lets several agents share one GPU.
+// The local GPU: plain processes, plain files, and a FIFO queue that lets several
+// agents share it. `local` is the machine itself and always there. Every `local run`
+// is also a session of its own, `local:<queue id>`, with its own page and progress.
 
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, renameSync, rmSync, statSync } from "fs";
 import { basename, dirname, join, resolve } from "path";
 
-import { db, STATE_DIR } from "./db";
+import { db, getSession, savePage, saveSession, STATE_DIR } from "./db";
 import { GpuError, usage } from "./errors";
 import { capture, exitCodeOf, posixShell, run, RUN_CMD, shellCall, sq } from "./proc";
 import { sha256File } from "./transfer";
@@ -71,8 +72,8 @@ export const local: Provider = {
     return target;
   },
 
-  async stop() {
-    throw usage("`local` is built in and cannot be stopped.");
+  async stop(s) {
+    throw usage(s.id === "local" ? "`local` is built in and cannot be stopped." : `${s.id} ends with its command: interrupt that \`gpu local run\` instead.`);
   },
 };
 
@@ -109,7 +110,7 @@ export async function localGpus(): Promise<GpuStat[]> {
 
 /** GPU readings of any session; null when it has no nvidia-smi. */
 export async function sessionGpus(p: Provider, s: Session, signal: AbortSignal): Promise<GpuStat[] | null> {
-  if (s.id === "local") return Bun.which("nvidia-smi") ? localGpus() : null;
+  if (s.provider === "local") return Bun.which("nvidia-smi") ? localGpus() : null;
   const r = await capture((io) => p.exec(s, GPU_QUERY.join(" "), io), { timeoutSec: 15, signal });
   if (r.exitCode === 127) return null;
   if (r.exitCode !== 0) throw new Error(`nvidia-smi exited ${r.exitCode}: ${(r.stderr || r.stdout).trim().slice(-200)}`);
@@ -151,8 +152,36 @@ export function localState(): string {
   return head ? `busy: ${head.label}` : "idle";
 }
 
+const runId = (queueId: number) => `local:${queueId}`;
+export const isRunId = (id: string) => /^local:\d+$/.test(id);
+
+/** The runs that wait or work now, oldest first. Those whose wrapper crashed are marked as gone. */
+export function localRuns(): Session[] {
+  // Read before the queue: a run that starts in between must not look crashed.
+  const open = db()
+    .query<{ id: string }, []>("SELECT id FROM sessions WHERE provider = 'local' AND id <> 'local' AND stopped_at IS NULL ORDER BY CAST(substr(id, 7) AS INTEGER)")
+    .all();
+  const queued = new Set(localQueue().map((q) => runId(q.id)));
+  return open.flatMap(({ id }) => {
+    // The condition keeps the real outcome of one that ended in between.
+    if (!queued.has(id)) db().query("UPDATE sessions SET status = 'gone', stopped_at = ? WHERE id = ? AND stopped_at IS NULL").run(Date.now(), id);
+    const s = getSession(id);
+    return s && !s.stopped_at ? [s] : [];
+  });
+}
+
+/** What plain `local` means to a watch: the only live run, or with `repeat` whatever was watched last. */
+export function localWatchTarget(repeat: boolean): Session {
+  const runs = localRuns();
+  if (runs.length > 1) throw usage(`Several local runs are live, so name yours: ${runs.map((r) => `${r.id} (${r.label})`).join(", ")}`);
+  const last = repeat
+    ? db().query<{ session_id: string }, []>("SELECT session_id FROM watch_configs WHERE session_id = 'local' OR session_id LIKE 'local:%' ORDER BY updated_at DESC LIMIT 1").get()
+    : null;
+  return (last && getSession(last.session_id)) ?? runs[0] ?? getSession("local")!;
+}
+
 /** Waits for the turn, runs `argv` on inherited stdio, and returns its exit code. */
-export async function queuedRun(label: string, argv: string[]): Promise<number> {
+export async function queuedRun(label: string, argv: string[], page?: string): Promise<number> {
   const bin = Bun.which(argv[0]!);
   if (!bin) {
     console.error(`gpu: command not found: ${argv[0]}`);
@@ -169,10 +198,20 @@ export async function queuedRun(label: string, argv: string[]): Promise<number> 
   const signals = ["SIGINT", "SIGTERM"] as const;
   for (const s of signals) process.on(s, onSignal);
 
-  const { lastInsertRowid } = db()
-    .query("INSERT INTO local_queue (pid, label, created_at) VALUES (?, ?, ?)")
-    .run(process.pid, label, Date.now());
-  const id = Number(lastInsertRowid);
+  const session: Session = { id: "", provider: "local", label, status: "queued", conn: {}, meta: {}, created_at: Date.now(), stopped_at: null };
+  const id = db()
+    .transaction(() => {
+      const { lastInsertRowid } = db()
+        .query("INSERT INTO local_queue (pid, label, created_at) VALUES (?, ?, ?)")
+        .run(process.pid, label, session.created_at);
+      session.id = runId(Number(lastInsertRowid));
+      saveSession(session);
+      if (page) savePage(session.id, page);
+      return Number(lastInsertRowid);
+    })
+    .immediate();
+  console.error(`gpu: this run is session ${session.id}`);
+  let code: number | undefined;
   try {
     let announced = 0;
     while (!received) {
@@ -184,10 +223,20 @@ export async function queuedRun(label: string, argv: string[]): Promise<number> 
     }
     if (received) return received === "SIGINT" ? 130 : 143;
     child = Bun.spawn([bin, ...argv.slice(1)], { stdio: ["inherit", "inherit", "inherit"] });
+    // From here on it counts as runtime. What came before was waiting.
+    saveSession(Object.assign(session, { status: "running", created_at: Date.now() }));
     if (received) child.kill(received);
     await child.exited;
-    return exitCodeOf(child);
+    return (code = exitCodeOf(child));
   } finally {
+    if (child) {
+      const status = received || code === 0 ? "stopped" : "failed";
+      saveSession({ ...session, status, meta: { exit_code: code ?? null }, stopped_at: Date.now() });
+    } else {
+      // Interrupted in the queue: it never ran, so there is nothing to remember.
+      for (const sql of ["DELETE FROM sessions WHERE id = ?", "DELETE FROM artifacts WHERE session_id = ?"]) db().query(sql).run(session.id);
+    }
+    // Last, because a live session without a place in the queue counts as crashed.
     db().query("DELETE FROM local_queue WHERE id = ?").run(id);
     for (const s of signals) process.off(s, onSignal);
   }
