@@ -52,6 +52,15 @@ function resolveConfig(sessionId: string, o: WatchOptions): WatchConfig {
 }
 
 export async function watch(s: Session, o: WatchOptions, signal: AbortSignal, log: (m: string) => void) {
+  const over = new AbortController();
+  try {
+    return await watchLoop(s, o, signal, log, () => void providers[s.provider].stayConnected?.(s, AbortSignal.any([signal, over.signal]), log));
+  } finally {
+    over.abort();
+  }
+}
+
+async function watchLoop(s: Session, o: WatchOptions, signal: AbortSignal, log: (m: string) => void, connect: () => void) {
   const config = resolveConfig(s.id, o);
   const compiled = Runtime.make({}).compile(config.script_source);
   if (!compiled.ok) throw usage(`Watch script does not compile: ${compiled.error.message}`);
@@ -65,6 +74,7 @@ export async function watch(s: Session, o: WatchOptions, signal: AbortSignal, lo
     clearMemory(s.id);
   }
 
+  connect();
   const files = watchFiles(s, signal, log);
   const startedAt = Date.now();
   let funds: { at: number; value: unknown } | undefined;

@@ -336,6 +336,8 @@ ticks reported; its changed_at is when done last moved, which reveals a stall:
   if (ctx.now - ctx.session.progress?.changed_at > 10 * 60e3) alert("stalled")
 ctx.session.cost_usd is the rent so far (null if unknown), for budgets:
   if (ctx.session.cost_usd > 5) alert("over budget")
+On Colab the watch also stays connected to the runtime. Without that, Colab deletes
+it after about 22 minutes, even while a detached job runs.
 Example:
   gpu watch vast:1 --probe "tail -n1 log.jsonl" --code 'progress(state.step, 1000, "loss " + state.loss); if (state.step >= 1000) alert("done", state)'`,
     options: { interval: str, probe: str, script: str, code: str, gpu: flag, "no-gpu": flag, repeat: flag },

@@ -89,6 +89,8 @@ export interface Provider {
   fetchWhole?(s: Session, path: string, dest: string): Promise<void>;
   /** Uploads and verifies; returns the final absolute remote path. */
   upload(s: Session, local: string, remote: string, sha256: string): Promise<string>;
+  /** Optional: keeps a connection open until the signal aborts, where that is what keeps a machine. Never rejects. */
+  stayConnected?(s: Session, signal: AbortSignal, log: (m: string) => void): Promise<void>;
   /** Destroys the runtime. Resolves when it is gone, including when it already was. */
   stop(s: Session): Promise<void>;
 }

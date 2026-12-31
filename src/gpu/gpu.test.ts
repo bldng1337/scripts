@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "os";
 import { join } from "path";
 
+import { runnerScript } from "./colab";
+
 const home = mkdtempSync(join(tmpdir(), "gpu-cli-test-"));
 
 // ─── Fake Vast.ai and Colab APIs ───────────────────────────────────────────
@@ -122,6 +124,33 @@ test("acquire falls back, destroys what failed, and repeats Colab's request unch
   expect(posts.length).toBe(2);
   expect(posts[1]).toEqual(posts[0]!);
 }, 30_000);
+
+test("the Colab runner outlasts long jobs, ends when unused, and starts again", async () => {
+  const dir = join(home, "runner").replaceAll("\\", "/");
+  mkdirSync(dir);
+  const has = (name: string) => existsSync(join(dir, name));
+  const add = (id: string, script: string) => writeFileSync(join(dir, `${id}.sh`), `${script}\n#gpu-cli:end\n`);
+  // Git Bash has neither tool; the runner only needs them to exist here.
+  const stubs = 'flock() { :; }; setsid() { "$@"; }\n';
+  const start = () => Bun.spawn([Bun.which("bash")!, "-c", stubs + runnerScript(dir, 2)], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+
+  add("job-long", "sleep 6; echo done; exit 3");
+  let runner = start();
+  await Bun.sleep(5000);
+  expect(runner.exitCode).toBeNull();
+  expect(has("beat")).toBe(true);
+  expect(has("job-long.exit")).toBe(false);
+  expect(await runner.exited).toBe(0);
+  expect(readFileSync(join(dir, "job-long.exit"), "utf8").trim()).toBe("3");
+  expect(readFileSync(join(dir, "job-long.out"), "utf8").trim()).toBe("done");
+  expect(has("beat")).toBe(false);
+
+  // One uploaded while no runner was there is picked up by the next.
+  add("job-late", "echo late");
+  runner = start();
+  await runner.exited;
+  expect(readFileSync(join(dir, "job-late.out"), "utf8").trim()).toBe("late");
+}, 60_000);
 
 test("errors map to exit codes and JSON on stderr", async () => {
   const [bad, missing] = await Promise.all([gpu("offers", "--tier", "huge", "--json"), gpu("exec", "vast:abc", "--cmd", "ls")]);

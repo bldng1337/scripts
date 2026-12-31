@@ -12,7 +12,7 @@ description: Rent, use and monitor GPUs (Vast.ai, Google Colab, local GPU). Use 
 1. **Renting costs the user's money.** Rent only when the user asked for it or agreed. Tell them the machine and its hourly price.
 2. **Always `gpu stop` what you rented**, also when the job failed or you give up. It deletes everything on the machine, so download the results first. Then check `gpu sessions`.
 3. **Leave other sessions alone.** Any you did not create belong to the user or another agent.
-4. **Estimated over 30 minutes: start a watch.** See [Watch](#watch).
+4. **Estimated over 30 minutes, or detached on Colab: start a watch.** See [Watch](#watch).
 5. **Something worth seeing: set up a page.** Training runs always qualify. See [Dashboard](#dashboard).
 
 ## Pick a machine
@@ -26,7 +26,8 @@ gpu acquire vast:123 --fallback vast:456,colab:gpu-t4-standard --name llama-lora
 ```
 
 Offers go stale within minutes, so pass a few fallbacks. The session id is `.session.id`. `--disk` (default 40 GB) and `--image` only affect Vast.
-When using Colab, prefer the `L4` tier as the A100 is often unavailable and gets preempted often.
+On Colab, prefer the `L4`, because the A100 is often unavailable. The plan may allow only one runtime at a time: `TOO_MANY_ACTIVE_RUNTIMES` means that another session holds it.
+**On Colab a detached job needs `gpu watch` running from the start, however short the job.** The watch stays connected to the runtime. Without that connection Colab deletes it after about 22 minutes, with all its files, even at full GPU load. The watch must run the whole time, so this computer has to stay on. After an alert, resume it with `--repeat` within 15 minutes.
 
 ## Run the job
 
@@ -49,7 +50,7 @@ gpu exec $S --script run.sh --detach --json                              # the s
 
 `gpu watch` blocks until its script calls `alert()`, then prints the alert as JSON. So run it **in the background** and carry on or end your turn: its exit is your signal. Do not poll with `exec` in a loop.
 
-Required if you expect the job to take over 30 minutes. For shorter ones it is optional.
+Required if you expect the job to take over 30 minutes, and for every detached job on Colab. Otherwise it is optional.
 
 Copy [assets/watch.js](assets/watch.js) to your working folder, set the constants at its top, and start it with this probe (fill in the two paths, `EXIT_FILE` and `METRICS.jsonl`):
 
