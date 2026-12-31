@@ -100,9 +100,9 @@ function parseGpus(csv: string): GpuStat[] {
   });
 }
 
-/** Empty when this machine has no NVIDIA driver. */
+/** Empty when this machine has no NVIDIA driver, or GPU_CLI_NO_SMI asks for none. */
 export async function localGpus(): Promise<GpuStat[]> {
-  if (!Bun.which("nvidia-smi")) return [];
+  if (process.env.GPU_CLI_NO_SMI || !Bun.which("nvidia-smi")) return [];
   const r = await capture((io) => run(GPU_QUERY, { ...io, timeoutSec: 15 }));
   return r.exitCode === 0 ? parseGpus(r.stdout) : [];
 }

@@ -23,6 +23,9 @@ export interface WatchOptions {
   intervalMs?: number;
   probe?: string;
   script?: string;
+  /** Force GPU readings on (--gpu) or off (--no-gpu). */
+  gpu?: boolean;
+  noGpu?: boolean;
   repeat: boolean;
 }
 
@@ -69,9 +72,15 @@ export async function watch(s: Session, o: WatchOptions, signal: AbortSignal, lo
   let smiError = "";
   let failures = 0;
 
+  // Polling nvidia-smi beside a busy job can crash it on Windows WDDM with a raw
+  // cudaErrorMemoryAllocation far below VRAM capacity, so on Windows a local
+  // session only gets readings with an explicit --gpu. Remote ones are unaffected.
+  const pollGpus = o.noGpu ? false : o.gpu || !(s.provider === "local" && process.platform === "win32");
+  if (!pollGpus) log("GPU telemetry off: gpus stays empty (pass --gpu to poll nvidia-smi)");
+
   /** Never fails the tick: the readings are a bonus the script did not ask for. */
   const readGpus = async (): Promise<GpuStat[]> => {
-    if (!hasSmi) return [];
+    if (!pollGpus || !hasSmi) return [];
     try {
       const gpus = await sessionGpus(providers[s.provider], s, signal);
       if (!gpus) {

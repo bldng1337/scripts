@@ -52,6 +52,9 @@ const api = Bun.serve({
 const env = {
   ...process.env,
   GPU_CLI_HOME: home,
+  // Tests never touch the real nvidia-smi: polling it beside a live local job
+  // can crash the job on Windows WDDM.
+  GPU_CLI_NO_SMI: "1",
   VAST_API_URL: `${api.url}vast`,
   VAST_API_KEY: "k",
   COLAB_API_URL: `${api.url}colab`,
@@ -340,16 +343,40 @@ test("skill watch: still reports stalls and failures", async () => {
   expect((await w.tick({ step: 10, exit: 1 }))).toBe("failed with exit code 1");
 });
 
-test("watch hands GPU readings to the script and never fails without them", async () => {
-  const r = await gpu("watch", "local", "--code", `alert("x", gpus)`);
-  expect(r.code).toBe(0);
-  const data = r.json().data;
-  if (Bun.which("nvidia-smi")) {
-    expect(data[0]).toMatchObject({ index: 0, name: expect.any(String), vram_total_mb: expect.any(Number) });
-    const local = (await gpu("sessions", "--json")).json().sessions[0];
-    expect(local).toMatchObject({ cost_usd: 0, load: { gpus: data } });
-  } else expect(data).toEqual([]);
+test("watch GPU telemetry: local on Windows skips it by default, and the flags control it", async () => {
+  // GPU_CLI_NO_SMI in the suite env stands in for a machine without a driver, so
+  // none of these touch the real nvidia-smi; readings are [] in every branch.
+  const code = `alert("x", gpus)`;
+  const off = await gpu("watch", "local", "--no-gpu", "--code", code);
+  expect(off.json().data).toEqual([]);
+  expect(off.err).toContain("GPU telemetry off");
+
+  if (process.platform === "win32") {
+    const plain = await gpu("watch", "local", "--code", code);
+    expect(plain.json().data).toEqual([]);
+    expect(plain.err).toContain("GPU telemetry off");
+  }
+
+  const on = await gpu("watch", "local", "--gpu", "--code", code);
+  expect(on.json().data).toEqual([]);
+  expect(on.err).not.toContain("GPU telemetry off");
+
+  expect((await gpu("watch", "local", "--gpu", "--no-gpu", "--code", code)).code).toBe(2);
 }, 20_000);
+
+test("quota skips local GPU readings while a local job holds the queue on Windows", async () => {
+  const { Database } = await import("bun:sqlite");
+  const d = new Database(join(home, "state.db"));
+  const local = async () => (await gpu("quota", "--json")).json().local;
+  expect(await local()).toMatchObject({ gpus: [], queue_length: 0 }); // [] also because GPU_CLI_NO_SMI fakes no driver
+
+  d.run("INSERT INTO local_queue (pid, label, created_at) VALUES (?, 'quota-test', ?)", [process.pid, Date.now()]);
+  const busy = await local();
+  if (process.platform === "win32") expect(busy).toMatchObject({ gpus: [], queue_length: 1, gpus_skipped: "local job is running" });
+  else expect(busy).toMatchObject({ queue_length: 1 });
+  d.run("DELETE FROM local_queue WHERE label = 'quota-test'");
+  d.close();
+});
 
 test("remote GPU readings: several cards, unsupported fields, no driver, broken driver", async () => {
   const { sessionGpus } = await import("./local");

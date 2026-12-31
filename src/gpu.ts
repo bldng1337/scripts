@@ -278,6 +278,7 @@ the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.
   quota: {
     usage: "quota [--json]",
     about: "Show funds, current burn and runway per provider, and local GPU load",
+    more: "While a local job runs, its GPU readings are skipped on Windows: polling\nnvidia-smi next to a WDDM job can crash it.",
     args: [0, 0],
     async run(_, v) {
       const q: any = await quota();
@@ -287,6 +288,7 @@ the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.
           ["colab", q.colab.compute_units === null ? "balance unknown" : `${q.colab.compute_units} compute units, burning ${q.colab.burn_units_per_hour}/h${q.colab.runway_hours === null ? "" : `, runway ${hrs(q.colab.runway_hours)}`}`],
           ...(q.colab.error ? [["", q.colab.error.message]] : [["", `plan ${q.colab.tier}, ${q.colab.runtimes} active`]]),
           ...(q.local.gpus ?? []).map((g: any) => ["local", `${g.name}: ${g.vram_used_mb}/${g.vram_total_mb} MB, ${g.util_pct}% busy, ${g.temp_c}°C`]),
+          ...(q.local.gpus_skipped ? [["local", `GPU readings skipped: ${q.local.gpus_skipped}`]] : []),
         ];
         return table(rows);
       });
@@ -303,12 +305,14 @@ the job ends and holds its exit code. On Vast, 255 means that ssh itself failed.
   },
 
   watch: {
-    usage: 'watch <session> [--interval 60s] [--probe "<cmd>"] [--script <file> | --code "<js>"] [--repeat]',
+    usage: 'watch <session> [--interval 60s] [--probe "<cmd>"] [--script <file> | --code "<js>"] [--gpu | --no-gpu] [--repeat]',
     about: "Block until a script calls alert(), then print the alert as JSON",
     more: `Each tick runs the script in a sandbox (15 s limit) with these globals:
   state               JSON printed by --probe, or null without one
   gpus                read before every tick, [] without nvidia-smi: [{ index, name,
                       util_pct, vram_used_mb, vram_total_mb, temp_c, power_w }]
+                      Off by default for \`local\` on Windows: polling nvidia-smi there can
+                      crash a running WDDM job. --gpu reads it anyway, --no-gpu never does.
   ctx                 { now, elapsedSec, session, quota, lastAlerts, memory }
                       (newest alert first)
   await exec(cmd)     { exitCode, stdout, stderr } from the session
@@ -334,10 +338,11 @@ ctx.session.cost_usd is the rent so far (null if unknown), for budgets:
   if (ctx.session.cost_usd > 5) alert("over budget")
 Example:
   gpu watch vast:1 --probe "tail -n1 log.jsonl" --code 'progress(state.step, 1000, "loss " + state.loss); if (state.step >= 1000) alert("done", state)'`,
-    options: { interval: str, probe: str, script: str, code: str, repeat: flag },
+    options: { interval: str, probe: str, script: str, code: str, gpu: flag, "no-gpu": flag, repeat: flag },
     args: [1, 1],
     async run([id], v, signal) {
       if (v.script && v.code) throw usage("Use --script or --code, not both.");
+      if (v.gpu && v["no-gpu"]) throw usage("Use --gpu or --no-gpu, not both.");
       const s = await requireSession(id!);
       const alert = await watch(
         s,
@@ -345,6 +350,8 @@ Example:
           intervalMs: v.interval && duration(v.interval),
           probe: v.probe,
           script: v.script ? await text(v.script, false, "a script") : v.code,
+          gpu: !!v.gpu,
+          noGpu: !!v["no-gpu"],
           repeat: !!v.repeat,
         },
         signal,

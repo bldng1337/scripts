@@ -336,7 +336,18 @@ export async function quota() {
         ...rest,
       };
     }),
-    orError("local", async () => ({ gpus: await localGpus(), queue_length: localQueue().length, burn_usd_per_hour: 0 })),
+    orError("local", async () => {
+      const queue = localQueue();
+      // On Windows WDDM, opening the GPU here while a job runs can fail the job's
+      // own allocations (a raw cudaErrorMemoryAllocation far below capacity).
+      const busy = process.platform === "win32" && queue.length > 0;
+      return {
+        gpus: busy ? [] : await localGpus(),
+        queue_length: queue.length,
+        burn_usd_per_hour: 0,
+        ...(busy && { gpus_skipped: "local job is running" }),
+      };
+    }),
   ]);
   return { vast: v, colab: c, local: l };
 }
