@@ -3,12 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "os";
 import { join } from "path";
 
-import { runnerScript } from "./colab";
+import { createDelay, runnerScript } from "./colab";
 
 const home = mkdtempSync(join(tmpdir(), "gpu-cli-test-"));
 
 // ─── Fake Vast.ai and Colab APIs ───────────────────────────────────────────
 
+/** When Colab was asked for a T4, which it answers with 429. */
+const t4Requests: number[] = [];
 const calls: { method: string; path: string; body: any }[] = [];
 const live = new Set<number>();
 let creates = 0;
@@ -44,6 +46,10 @@ const api = Bun.serve({
       return Response.json({ runtimeSpecs: [{ key, eligible: true }, { key: { ...key, accelerator: "H100" }, eligible: false }] });
     }
     if (path === "/colab/runtimes" && req.method === "POST") {
+      if (body.runtimeSpec.accelerator === "T4") {
+        t4Requests.push(Date.now());
+        return Response.json({ error: { status: "RESOURCE_EXHAUSTED", message: "full" } }, { status: 429 });
+      }
       const error = ++creates === 1 ? { code: 4, message: "deadline" } : { code: 9, message: "full", details: [{ reason: "NO_CAPACITY" }] };
       return Response.json({ name: "operations/1", done: true, error });
     }
@@ -123,6 +129,19 @@ test("acquire falls back, destroys what failed, and repeats Colab's request unch
   const posts = calls.filter((c) => c.method === "POST" && c.path.startsWith("/colab/runtimes?"));
   expect(posts.length).toBe(2);
   expect(posts[1]).toEqual(posts[0]!);
+}, 30_000);
+
+test("a full Colab is asked again slowly, with a ceiling", async () => {
+  const delays = Array.from({ length: 12 }, (_, i) => createDelay(i + 1));
+  expect(delays[0]).toBeLessThanOrEqual(6250);
+  delays.forEach((d, i) => expect(d).toBeGreaterThanOrEqual(Math.min(5000 * 2 ** i * 0.75, 120_000)));
+  expect(Math.max(...delays)).toBe(120_000);
+
+  const r = await gpu("acquire", "colab:gpu-t4-standard", "--name", "x", "--wait", "9", "--json");
+  expect(r.code).toBe(5);
+  // One request per try: no quick repeats underneath. A third would come after the wait time.
+  expect(t4Requests.length).toBe(2);
+  expect(t4Requests[1]! - t4Requests[0]!).toBeGreaterThanOrEqual(3700);
 }, 30_000);
 
 test("the Colab runner outlasts long jobs, ends when unused, and starts again", async () => {

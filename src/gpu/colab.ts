@@ -85,7 +85,11 @@ async function api<T = any>(path: string, o: RequestOptions = {}): Promise<T> {
   });
   const body: any = await res.json().catch(() => ({}));
   if (res.ok) return body;
-  throw statusError(body.error ?? { message: `HTTP ${res.status}` }, res.status);
+  const e = statusError(body.error ?? { message: `HTTP ${res.status}` }, res.status);
+  e.details.http = res.status;
+  const after = Number(res.headers.get("retry-after"));
+  if (after > 0) e.details.retry_after_sec = after;
+  throw e;
 }
 
 /** google.rpc.Status (from HTTP or from a finished operation) as a GpuError. */
@@ -244,6 +248,14 @@ export async function colabAcquire(spec: string, o: AcquireOptions): Promise<Ses
   }
 }
 
+/**
+ * Wait before asking for a runtime again: about 5 s, doubling up to 2 minutes.
+ * Slow on purpose: Google blocks accounts that repeat this request quickly.
+ */
+export const createDelay = (attempt: number) => Math.min(backoff(attempt, 5000, Infinity), 120_000);
+/** Tries when Google's side is failing, as opposed to full. After that the next offer is the better bet. */
+const MAX_FAILING_TRIES = 3;
+
 async function createRuntime(key: SpecKey, runtimeId: string, requestId: string, o: AcquireOptions): Promise<Runtime> {
   const get = () => api<Runtime>(`/runtimes/${runtimeId}`, { signal: o.signal });
   for (let attempt = 1; Date.now() < o.deadline; attempt++) {
@@ -254,6 +266,8 @@ async function createRuntime(key: SpecKey, runtimeId: string, requestId: string,
         json: { runtimeSpec: key },
         signal: o.signal,
         timeoutMs: Math.max(1000, Math.min(left(), 120_000)),
+        // Only the slow loop here may repeat it.
+        attempts: 1,
       });
       while (!op.done) {
         if (left() <= 0) throw new GpuError("TIMEOUT", "still queued");
@@ -270,10 +284,19 @@ async function createRuntime(key: SpecKey, runtimeId: string, requestId: string,
       if (!(e instanceof GpuError)) throw e;
       // An earlier attempt already finished; the ID is ours.
       if (e.details.rpc === "ALREADY_EXISTS") return get();
-      const retry = e.code === "TIMEOUT" || e.details.rpc === "RESOURCE_EXHAUSTED";
-      if (!retry) throw e;
-      o.log(`colab:${runtimeId} ${e.message}; repeating the same request to keep our place`);
-      await sleep(Math.min(backoff(attempt), Math.max(0, left())), o.signal);
+      const { rpc, http } = e.details as { rpc?: string; http?: number };
+      const full = e.code === "TIMEOUT" || rpc === "RESOURCE_EXHAUSTED" || http === 429;
+      // No status at all means that there was no answer.
+      const failing = rpc === "UNAVAILABLE" || (http ?? 0) >= 500 || (e.code === "PROVIDER" && rpc === undefined);
+      if (!full && !(failing && attempt < MAX_FAILING_TRIES)) throw e;
+      const delay = Math.max(createDelay(attempt), ((e.details.retry_after_sec as number) ?? 0) * 1000);
+      // Another try would come too late, so leave the time to the next offer.
+      if (delay >= left()) {
+        if (e.code === "TIMEOUT") break;
+        throw e;
+      }
+      o.log(`colab:${runtimeId} ${e.message}; repeating the same request in ${Math.round(delay / 1000)} s to keep our place`);
+      await sleep(delay, o.signal);
     }
   }
   throw new GpuError("TIMEOUT", `Colab had no ${key.accelerator} for us within the wait time.`);

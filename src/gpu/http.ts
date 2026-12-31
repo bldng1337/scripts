@@ -43,7 +43,7 @@ export async function request(url: string, o: RequestOptions = {}): Promise<Resp
   }
 }
 
-export const backoff = (attempt: number) => Math.min(500 * 2 ** (attempt - 1), 15_000) * (0.75 + Math.random() / 2);
+export const backoff = (attempt: number, baseMs = 500, maxMs = 15_000) => Math.min(baseMs * 2 ** (attempt - 1), maxMs) * (0.75 + Math.random() / 2);
 
 export async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
