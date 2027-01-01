@@ -1,13 +1,14 @@
 #!/usr/bin/env bun
-// dev — lightweight project management tool (init / clone / fork / check under DEV_ROOT).
+// dev — lightweight project management tool (init / clone / fork / check / sweep under DEV_ROOT).
 
 import { $ } from "bun";
 import { existsSync } from "fs";
-import { basename, join } from "path";
+import { basename, join, relative } from "path";
 
 import { checkProject, checkProjects, describeRefs, pushProject } from "./check";
 import { config } from "./config";
 import { resolveUser, withUser } from "./gh";
+import { isCargoRunning, sweepAll } from "./sweep";
 import { c, die, log, parseArgs, parseGithubSlug, success, warn } from "./utils";
 
 const { dev_root: DEV_ROOT, default_user: DEFAULT_USER } = config;
@@ -21,6 +22,7 @@ ${c.bold("Usage:")}
   dev clone <url> [--user <github-username>]
   dev fork <url|owner/repo> [--user <github-username>]
   dev check [--push]
+  dev sweep [--dry-run] [--days <n>]
 
 ${c.bold("Commands:")}
   ${c.bold("init <name>")}     Initialise a new project under ${DEV_ROOT}\\<name>
@@ -44,6 +46,12 @@ ${c.bold("Commands:")}
     --push           Push all unpushed commits on every branch first (never
                      forces, never commits). Branches without an upstream get one.
 
+  ${c.bold("sweep")}           Delete stale Cargo build output in every project in ${DEV_ROOT}:
+                   dependencies no build has used lately, and old incremental
+                   caches. Does nothing while a Cargo build is running.
+    --dry-run        Only show what would be deleted
+    --days <n>       Keep what was used in the last n days (default: 14)
+
 ${c.bold("Examples:")}
   dev init my-app
   dev init my-app --public --user workaccount
@@ -54,6 +62,7 @@ ${c.bold("Examples:")}
   dev fork danReynolds/tailscale_dart --user workaccount
   dev check
   dev check --push
+  dev sweep --dry-run
 `);
   process.exit(0);
 }
@@ -274,6 +283,33 @@ async function cmdCheck(raw: string[]) {
   }
 }
 
+async function cmdSweep(raw: string[]) {
+  const { positional, flags, options } = parseArgs(raw, {
+    flags: ["--dry-run"],
+    options: ["--days"],
+  });
+  if (positional.length)
+    die("Unexpected argument.\n  Usage: dev sweep [--dry-run] [--days <n>]");
+  const days = Number(options.get("days") ?? 14);
+  if (!Number.isInteger(days) || days < 1) die("--days must be a whole number of at least 1.");
+  if (!existsSync(DEV_ROOT)) die(`dev_root does not exist: ${DEV_ROOT}`);
+
+  const dryRun = flags.has("--dry-run");
+  if (!dryRun && (await isCargoRunning())) {
+    warn("A Cargo build is running, nothing was swept.");
+    return;
+  }
+
+  const reports = await sweepAll(DEV_ROOT, { days, incrementalDays: 3, dryRun });
+  for (const { targetDir, dependencies, incrementalBytes, errors } of reports) {
+    const incremental = `${(incrementalBytes / 1024 ** 3).toFixed(2)} GiB incremental`;
+    console.log(`${c.bold(relative(DEV_ROOT, targetDir))}  ${dependencies} · ${incremental}`);
+    for (const error of errors) warn(error);
+  }
+  if (reports.some((r) => r.errors.length)) process.exitCode = 1;
+  else success(`${dryRun ? "Checked" : "Swept"} ${reports.length} target folders.`);
+}
+
 // ─── Entry point ───────────────────────────────────────────────────────────
 
 const [, , command, ...rest] = process.argv;
@@ -292,6 +328,9 @@ switch (command) {
     break;
   case "check":
     await cmdCheck(rest);
+    break;
+  case "sweep":
+    await cmdSweep(rest);
     break;
   default:
     die(`Unknown command: "${command}"\nRun \`dev --help\` for usage.`);
